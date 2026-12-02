@@ -1,0 +1,200 @@
+class GoodStockDomainError(Exception):
+    error_code: str
+    status_code: int
+    message: str
+    details: dict[str, str | int | float]
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        status_code: int,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.message = message
+        self.details = dict(details) if details is not None else {}
+
+
+class InsufficientOnlineStockError(GoodStockDomainError):
+    sku_id: str
+    requested: int
+    available: int
+
+    def __init__(
+        self,
+        sku_id: str,
+        requested: int,
+        available: int,
+        message: str | None = None,
+    ) -> None:
+        resolved_message = (
+            message
+            if message is not None
+            else (
+                f"Stock online insuficiente para {sku_id}: "
+                f"solicitado {requested}, disponible {available}."
+            )
+        )
+        super().__init__(
+            resolved_message,
+            error_code="INSUFFICIENT_ONLINE_STOCK",
+            status_code=409,
+            details={
+                "sku_id": sku_id,
+                "requested": requested,
+                "available": available,
+            },
+        )
+        self.sku_id = sku_id
+        self.requested = requested
+        self.available = available
+
+
+class InvalidStateTransitionError(GoodStockDomainError):
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            error_code="INVALID_STATE_TRANSITION",
+            status_code=422,
+            details=details,
+        )
+
+
+class SkuNotFoundError(GoodStockDomainError):
+    sku_id: str
+
+    def __init__(
+        self,
+        sku_id: str = "",
+        message: str | None = None,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        is_free_text = " " in sku_id
+        merged_details: dict[str, str | int | float] = {}
+        if sku_id and not is_free_text:
+            merged_details["sku_id"] = sku_id
+        if details is not None:
+            merged_details.update(details)
+        if message is not None:
+            resolved_message = message
+        elif is_free_text:
+            resolved_message = sku_id
+        elif sku_id:
+            resolved_message = f"SKU no encontrado: {sku_id}."
+        else:
+            resolved_message = "SKU no encontrado."
+        super().__init__(
+            resolved_message,
+            error_code="SKU_NOT_FOUND",
+            status_code=404,
+            details=merged_details,
+        )
+        raw_sku = merged_details.get("sku_id", "" if is_free_text else sku_id)
+        self.sku_id = str(raw_sku)
+
+
+class AlertNotFoundError(GoodStockDomainError):
+    alert_id: str
+
+    def __init__(
+        self,
+        alert_id: str = "",
+        message: str | None = None,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        is_free_text = " " in alert_id
+        merged_details: dict[str, str | int | float] = {}
+        if alert_id and not is_free_text:
+            merged_details["alert_id"] = alert_id
+        if details is not None:
+            merged_details.update(details)
+        if message is not None:
+            resolved_message = message
+        elif is_free_text:
+            resolved_message = alert_id
+        elif alert_id:
+            resolved_message = f"Alerta no encontrada: {alert_id}."
+        else:
+            resolved_message = "Alerta no encontrada."
+        super().__init__(
+            resolved_message,
+            error_code="ALERT_NOT_FOUND",
+            status_code=404,
+            details=merged_details,
+        )
+        raw_alert = merged_details.get("alert_id", "" if is_free_text else alert_id)
+        self.alert_id = str(raw_alert)
+
+
+class AlertAlreadyResolvedError(GoodStockDomainError):
+    alert_id: str
+
+    def __init__(
+        self,
+        alert_id: str = "",
+        message: str | None = None,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        is_free_text = " " in alert_id
+        merged_details: dict[str, str | int | float] = {}
+        if alert_id and not is_free_text:
+            merged_details["alert_id"] = alert_id
+        if details is not None:
+            merged_details.update(details)
+        if message is not None:
+            resolved_message = message
+        elif is_free_text:
+            resolved_message = alert_id
+        elif alert_id:
+            resolved_message = f"La alerta {alert_id} ya fue resuelta."
+        else:
+            resolved_message = "La alerta ya fue resuelta."
+        super().__init__(
+            resolved_message,
+            error_code="ALERT_ALREADY_RESOLVED",
+            status_code=409,
+            details=merged_details,
+        )
+        raw_alert = merged_details.get("alert_id", "" if is_free_text else alert_id)
+        self.alert_id = str(raw_alert)
+
+
+class ScenarioNotFoundError(GoodStockDomainError):
+    scenario_id: str
+
+    def __init__(
+        self,
+        scenario_id: str = "",
+        message: str | None = None,
+        details: dict[str, str | int | float] | None = None,
+    ) -> None:
+        is_free_text = " " in scenario_id
+        merged_details: dict[str, str | int | float] = {}
+        if scenario_id and not is_free_text:
+            merged_details["scenario_id"] = scenario_id
+        if details is not None:
+            merged_details.update(details)
+        if message is not None:
+            resolved_message = message
+        elif is_free_text:
+            resolved_message = scenario_id
+        elif scenario_id:
+            resolved_message = f"Escenario no encontrado: {scenario_id}."
+        else:
+            resolved_message = "Escenario no encontrado."
+        super().__init__(
+            resolved_message,
+            error_code="SCENARIO_NOT_FOUND",
+            status_code=404,
+            details=merged_details,
+        )
+        raw_scenario = merged_details.get("scenario_id", "" if is_free_text else scenario_id)
+        self.scenario_id = str(raw_scenario)

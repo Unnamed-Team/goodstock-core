@@ -11,10 +11,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: Unnamed-Team/goodstock-workspace
+          sparse-checkout: contracts
+          path: workspace
+      - run: mv workspace/contracts contracts
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv sync --all-groups
-      - run: uv run ruff check src tests
-      - run: uv run mypy --strict src
-      - run: uv run pytest
+      - run: uv --directory core sync --all-groups
+      - run: uv --directory core run ruff check src tests
+      - run: uv --directory core run mypy --strict src
+      - run: uv --directory core run ty check src
+      - run: uv --directory core run pytest

@@ -15,6 +15,34 @@ class CbarBreakdown(BaseModel):
     affected_companion_skus: list[str]
 
 
+_CBAR_FIELDS: set[str] = set(CbarBreakdown.model_fields)
+
+
+def _fast_cbar(
+    sku_id: str,
+    direct_loss_clp: int,
+    cascade_loss_clp: int,
+    total_cbar_clp: int,
+    affected_companion_skus: list[str],
+) -> CbarBreakdown:
+    obj = CbarBreakdown.__new__(CbarBreakdown)
+    object.__setattr__(
+        obj,
+        "__dict__",
+        {
+            "sku_id": sku_id,
+            "direct_loss_clp": direct_loss_clp,
+            "cascade_loss_clp": cascade_loss_clp,
+            "total_cbar_clp": total_cbar_clp,
+            "affected_companion_skus": affected_companion_skus,
+        },
+    )
+    object.__setattr__(obj, "__pydantic_fields_set__", _CBAR_FIELDS)
+    object.__setattr__(obj, "__pydantic_extra__", None)
+    object.__setattr__(obj, "__pydantic_private__", None)
+    return obj
+
+
 class CausalBasketEngine:
     def __init__(self, catalog: CatalogContract) -> None:
         self.sku_ids: list[str] = [product.sku_id for product in catalog.products]
@@ -43,6 +71,9 @@ class CausalBasketEngine:
                 if clipped_prob > float(self.C[trigger_idx, dependent_idx]):
                     self.C[trigger_idx, dependent_idx] = clipped_prob
 
+        self._direct_coeff: NDArray[np.float64] = self.lambdas * self.m
+        self._cascade_coeff: NDArray[np.float64] = self.lambdas * (self.C @ self.m)
+
         self.companion_skus: list[list[str]] = []
         for row_idx in range(count):
             row = self.C[row_idx]
@@ -60,26 +91,23 @@ class CausalBasketEngine:
             [float(stockout_probs.get(sku_id, 0.0)) for sku_id in self.sku_ids],
             dtype=np.float64,
         )
-        probs = np.clip(
-            np.nan_to_num(raw_probs, nan=0.0, posinf=1.0, neginf=0.0),
-            0.0,
-            1.0,
-        )
-        direct_loss = probs * self.lambdas * self.m
-        cascade_loss = probs * self.lambdas * (self.C @ self.m)
+        probs = np.nan_to_num(raw_probs, nan=0.0, posinf=1.0, neginf=0.0).clip(0.0, 1.0)
+        direct_loss = probs * self._direct_coeff
+        cascade_loss = probs * self._cascade_coeff
         total_cbar = direct_loss + cascade_loss
 
-        direct_clp = np.maximum(0, np.rint(direct_loss).astype(np.int64))
-        cascade_clp = np.maximum(0, np.rint(cascade_loss).astype(np.int64))
-        total_clp = np.maximum(0, np.rint(total_cbar).astype(np.int64))
+        direct_clp: list[int] = np.maximum(0, np.rint(direct_loss).astype(np.int64)).tolist()
+        cascade_clp: list[int] = np.maximum(0, np.rint(cascade_loss).astype(np.int64)).tolist()
+        total_clp: list[int] = np.maximum(0, np.rint(total_cbar).astype(np.int64)).tolist()
+        companions = self.companion_skus
 
         return {
-            sku_id: CbarBreakdown(
+            sku_id: _fast_cbar(
                 sku_id=sku_id,
-                direct_loss_clp=int(direct_clp[idx]),
-                cascade_loss_clp=int(cascade_clp[idx]),
-                total_cbar_clp=int(total_clp[idx]),
-                affected_companion_skus=list(self.companion_skus[idx]),
+                direct_loss_clp=direct_clp[idx],
+                cascade_loss_clp=cascade_clp[idx],
+                total_cbar_clp=total_clp[idx],
+                affected_companion_skus=list(companions[idx]),
             )
             for idx, sku_id in enumerate(self.sku_ids)
         }

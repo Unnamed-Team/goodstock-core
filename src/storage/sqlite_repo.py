@@ -1,6 +1,8 @@
 import asyncio
 import sqlite3
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,7 +10,13 @@ from src.domain.exceptions import AlertNotFoundError, ScenarioNotFoundError, Sku
 from src.domain.schemas import (
     AcceptSubstituteResponse,
     EventIngestResponse,
+    MetricsHistoryPoint,
+    OperatorRole,
+    OperatorSession,
     ScenarioResetResponse,
+    StoreSettings,
+    UpdateSessionRequest,
+    UpdateStoreSettingsRequest,
 )
 from src.domain.state_machine import (
     apply_human_alert_resolution,
@@ -20,9 +28,11 @@ from src.gen.contracts import (
     ABMetrics,
     AcceptSubstituteRequest,
     AlertReviewRequest,
+    AssignmentStatus,
     CatalogContract,
     ProductSpec,
     ReconciliationAlert,
+    RestockDispatchResponse,
     ScenarioId,
     SkuInventoryState,
     StoreEventPayload,
@@ -43,6 +53,10 @@ class SqliteInventoryRepository:
             "sim_lider": asyncio.Lock(),
             "live_camera": asyncio.Lock(),
         }
+        self._executor: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="goodstock-sqlite",
+        )
         self._conn: sqlite3.Connection | None = None
         self._inventory: dict[ScenarioId, dict[str, SkuInventoryState]] = {
             "sim_lider": {},
@@ -59,6 +73,38 @@ class SqliteInventoryRepository:
             "sim_lider": 0,
             "live_camera": 0,
         }
+        self._assignments: dict[ScenarioId, dict[str, tuple[AssignmentStatus, int | None]]] = {
+            "sim_lider": {},
+            "live_camera": {},
+        }
+        self._settings: dict[ScenarioId, StoreSettings] = {
+            scenario_id: self._default_settings(scenario_id) for scenario_id in SCENARIO_IDS
+        }
+        self._metrics_history: dict[ScenarioId, list[MetricsHistoryPoint]] = {
+            "sim_lider": [],
+            "live_camera": [],
+        }
+        self._session: OperatorSession = self._default_session()
+        self._session_lock: asyncio.Lock = asyncio.Lock()
+
+    def _default_settings(self, scenario_id: ScenarioId) -> StoreSettings:
+        return StoreSettings(
+            scenario_id=scenario_id,
+            reconciliation_window_seconds=self._catalog.reconciliation_window_seconds,
+            low_confidence_threshold=self._catalog.low_confidence_threshold,
+            shopper_sim_enabled=scenario_id == "sim_lider",
+            updated_at_ms=0,
+        )
+
+    def _default_session(self) -> OperatorSession:
+        return OperatorSession(
+            session_id="default",
+            operator_name="Operador Turno",
+            role="SUPERVISOR",
+            store_name=self._catalog.store_name,
+            active=True,
+            updated_at_ms=0,
+        )
 
     @staticmethod
     def _default_metrics(scenario_id: ScenarioId) -> ABMetrics:
@@ -82,6 +128,22 @@ class SqliteInventoryRepository:
             raise RuntimeError("Repository is not initialized.")
         return self._conn
 
+    def _execute_in_tx[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = fn(conn)
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    async def _run_db[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, self._execute_in_tx, fn)
+
     def _require_scenario(self, scenario_id: ScenarioId) -> None:
         if scenario_id not in self._locks:
             raise ScenarioNotFoundError(scenario_id)
@@ -102,6 +164,7 @@ class SqliteInventoryRepository:
                 "accounting_stock": int(row["accounting_stock"]),
                 "observed_shelf_stock": int(row["observed_shelf_stock"]),
                 "pending_removals": int(row["pending_removals"]),
+                "backroom_stock": int(row["backroom_stock"]),
                 "active_reservations": int(row["active_reservations"]),
                 "available_online": int(row["available_online"]),
                 "estimated_cart_stock": float(row["estimated_cart_stock"]),
@@ -153,14 +216,15 @@ class SqliteInventoryRepository:
             (
                 "INSERT INTO inventory_state ("
                 "scenario_id, sku_id, erp_stock, accounting_stock, observed_shelf_stock, "
-                "pending_removals, active_reservations, available_online, "
+                "pending_removals, backroom_stock, active_reservations, available_online, "
                 "estimated_cart_stock, stockout_probability, updated_at_ms"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(scenario_id, sku_id) DO UPDATE SET "
                 "erp_stock = excluded.erp_stock, "
                 "accounting_stock = excluded.accounting_stock, "
                 "observed_shelf_stock = excluded.observed_shelf_stock, "
                 "pending_removals = excluded.pending_removals, "
+                "backroom_stock = excluded.backroom_stock, "
                 "active_reservations = excluded.active_reservations, "
                 "available_online = excluded.available_online, "
                 "estimated_cart_stock = excluded.estimated_cart_stock, "
@@ -174,6 +238,7 @@ class SqliteInventoryRepository:
                 state.accounting_stock,
                 state.observed_shelf_stock,
                 state.pending_removals,
+                state.backroom_stock,
                 state.active_reservations,
                 state.available_online,
                 state.estimated_cart_stock,
@@ -301,154 +366,324 @@ class SqliteInventoryRepository:
             self._alerts[scenario_id] = [self._row_to_alert(row) for row in alert_rows]
             self._metrics[scenario_id] = self._load_metrics_row(conn, scenario_id)
 
+            assign_rows = conn.execute(
+                (
+                    "SELECT sku_id, status, dispatched_at_ms "
+                    "FROM restock_assignments WHERE scenario_id = ?"
+                ),
+                (scenario_id,),
+            ).fetchall()
+            loaded_assignments: dict[str, tuple[AssignmentStatus, int | None]] = {}
+            for row in assign_rows:
+                raw_status = str(row["status"])
+                status: AssignmentStatus = (
+                    "DISPATCHED"
+                    if raw_status == "DISPATCHED"
+                    else ("RESTOCKING" if raw_status == "RESTOCKING" else "IDLE")
+                )
+                dispatched_raw = row["dispatched_at_ms"]
+                loaded_assignments[str(row["sku_id"])] = (
+                    status,
+                    int(dispatched_raw) if dispatched_raw is not None else None,
+                )
+            self._assignments[scenario_id] = loaded_assignments
+
+            settings_row = conn.execute(
+                "SELECT * FROM store_settings WHERE scenario_id = ?",
+                (scenario_id,),
+            ).fetchone()
+            if settings_row is not None:
+                self._settings[scenario_id] = StoreSettings(
+                    scenario_id=scenario_id,
+                    reconciliation_window_seconds=int(
+                        settings_row["reconciliation_window_seconds"]
+                    ),
+                    low_confidence_threshold=float(settings_row["low_confidence_threshold"]),
+                    shopper_sim_enabled=bool(settings_row["shopper_sim_enabled"]),
+                    updated_at_ms=int(settings_row["updated_at_ms"]),
+                )
+
+            history_rows = conn.execute(
+                (
+                    "SELECT scenario_id, seq, ts_ms, erp_blind_stockouts, "
+                    "erp_lost_revenue_clp, goodstock_rescued_revenue_clp, "
+                    "completed_restocks, total_cbar_clp "
+                    "FROM metrics_history WHERE scenario_id = ? "
+                    "ORDER BY id DESC LIMIT 60"
+                ),
+                (scenario_id,),
+            ).fetchall()
+            loaded_history: list[MetricsHistoryPoint] = [
+                MetricsHistoryPoint(
+                    scenario_id=scenario_id,
+                    seq=int(h["seq"]),
+                    ts_ms=int(h["ts_ms"]),
+                    erp_blind_stockouts=int(h["erp_blind_stockouts"]),
+                    erp_lost_revenue_clp=int(h["erp_lost_revenue_clp"]),
+                    goodstock_rescued_revenue_clp=int(h["goodstock_rescued_revenue_clp"]),
+                    completed_restocks=int(h["completed_restocks"]),
+                    total_cbar_clp=int(h["total_cbar_clp"]),
+                )
+                for h in reversed(history_rows)
+            ]
+            self._metrics_history[scenario_id] = loaded_history
+
+        session_row = conn.execute(
+            "SELECT * FROM operator_sessions WHERE session_id = ?",
+            ("default",),
+        ).fetchone()
+        if session_row is not None:
+            raw_role = str(session_row["role"])
+            role: OperatorRole = "RESTOCKER" if raw_role == "RESTOCKER" else "SUPERVISOR"
+            self._session = OperatorSession(
+                session_id=str(session_row["session_id"]),
+                operator_name=str(session_row["operator_name"]),
+                role=role,
+                store_name=str(session_row["store_name"]),
+                active=bool(session_row["active"]),
+                updated_at_ms=int(session_row["updated_at_ms"]),
+            )
+
     async def initialize(self) -> None:
         if self._db_target != ":memory:" and not self._db_target.startswith("file:"):
             Path(self._db_target).parent.mkdir(parents=True, exist_ok=True)
 
-        conn = sqlite3.connect(
-            self._db_target,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        self._conn = conn
+        def _init_sync() -> None:
+            conn = sqlite3.connect(
+                self._db_target,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn = conn
 
-        now_ms = int(time.time() * 1000)
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS scenario_seq ("
-                "scenario_id TEXT PRIMARY KEY, "
-                "seq INTEGER NOT NULL DEFAULT 0"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS inventory_state ("
-                "scenario_id TEXT NOT NULL, "
-                "sku_id TEXT NOT NULL, "
-                "erp_stock INTEGER NOT NULL CHECK (erp_stock >= 0), "
-                "accounting_stock INTEGER NOT NULL CHECK (accounting_stock >= 0), "
-                "observed_shelf_stock INTEGER NOT NULL CHECK (observed_shelf_stock >= 0), "
-                "pending_removals INTEGER NOT NULL CHECK (pending_removals >= 0), "
-                "active_reservations INTEGER NOT NULL CHECK (active_reservations >= 0), "
-                "available_online INTEGER NOT NULL CHECK (available_online >= 0), "
-                "estimated_cart_stock REAL NOT NULL DEFAULT 0.0, "
-                "stockout_probability REAL NOT NULL DEFAULT 0.0, "
-                "updated_at_ms INTEGER NOT NULL, "
-                "PRIMARY KEY (scenario_id, sku_id)"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS processed_events ("
-                "event_id TEXT PRIMARY KEY, "
-                "scenario_id TEXT NOT NULL, "
-                "sku_id TEXT NOT NULL, "
-                "event_type TEXT NOT NULL, "
-                "quantity INTEGER NOT NULL, "
-                "response_json TEXT NOT NULL, "
-                "created_at_ms INTEGER NOT NULL"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS pending_removal_lots ("
-                "lot_id TEXT PRIMARY KEY, "
-                "scenario_id TEXT NOT NULL, "
-                "sku_id TEXT NOT NULL, "
-                "remaining_qty INTEGER NOT NULL CHECK (remaining_qty >= 0), "
-                "confidence REAL NOT NULL, "
-                "created_at_ms INTEGER NOT NULL, "
-                "expires_at_ms INTEGER NOT NULL, "
-                "alerted INTEGER NOT NULL DEFAULT 0"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS alerts ("
-                "alert_id TEXT PRIMARY KEY, "
-                "scenario_id TEXT NOT NULL, "
-                "sku_id TEXT NOT NULL, "
-                "product_name TEXT NOT NULL, "
-                "bay_id TEXT NOT NULL, "
-                "alert_kind TEXT NOT NULL, "
-                "status TEXT NOT NULL, "
-                "quantity INTEGER NOT NULL, "
-                "confidence REAL NOT NULL, "
-                "message TEXT NOT NULL, "
-                "created_at_ms INTEGER NOT NULL, "
-                "resolved_at_ms INTEGER, "
-                "resolution_note TEXT"
-                ")"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS ab_metrics ("
-                "scenario_id TEXT PRIMARY KEY, "
-                "erp_blind_stockouts INTEGER NOT NULL DEFAULT 0, "
-                "erp_lost_revenue_clp INTEGER NOT NULL DEFAULT 0, "
-                "goodstock_rescued_sales INTEGER NOT NULL DEFAULT 0, "
-                "goodstock_rescued_revenue_clp INTEGER NOT NULL DEFAULT 0, "
-                "prevented_online_oversells INTEGER NOT NULL DEFAULT 0, "
-                "completed_restocks INTEGER NOT NULL DEFAULT 0, "
-                "engine_latency_ms REAL NOT NULL DEFAULT 0.0"
-                ")"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_lots_fifo "
-                "ON pending_removal_lots (scenario_id, sku_id, created_at_ms)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_alerts_scenario_created "
-                "ON alerts (scenario_id, created_at_ms DESC)"
-            )
-
-            for scenario_id in SCENARIO_IDS:
+            now_ms = int(time.time() * 1000)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 conn.execute(
-                    "INSERT OR IGNORE INTO scenario_seq (scenario_id, seq) VALUES (?, 0)",
-                    (scenario_id,),
+                    "CREATE TABLE IF NOT EXISTS scenario_seq ("
+                    "scenario_id TEXT PRIMARY KEY, "
+                    "seq INTEGER NOT NULL DEFAULT 0"
+                    ")"
                 )
                 conn.execute(
-                    "INSERT OR IGNORE INTO ab_metrics (scenario_id) VALUES (?)",
-                    (scenario_id,),
+                    "CREATE TABLE IF NOT EXISTS inventory_state ("
+                    "scenario_id TEXT NOT NULL, "
+                    "sku_id TEXT NOT NULL, "
+                    "erp_stock INTEGER NOT NULL CHECK (erp_stock >= 0), "
+                    "accounting_stock INTEGER NOT NULL CHECK (accounting_stock >= 0), "
+                    "observed_shelf_stock INTEGER NOT NULL CHECK (observed_shelf_stock >= 0), "
+                    "pending_removals INTEGER NOT NULL CHECK (pending_removals >= 0), "
+                    "backroom_stock INTEGER NOT NULL DEFAULT 0 CHECK (backroom_stock >= 0), "
+                    "active_reservations INTEGER NOT NULL CHECK (active_reservations >= 0), "
+                    "available_online INTEGER NOT NULL CHECK (available_online >= 0), "
+                    "estimated_cart_stock REAL NOT NULL DEFAULT 0.0, "
+                    "stockout_probability REAL NOT NULL DEFAULT 0.0, "
+                    "updated_at_ms INTEGER NOT NULL, "
+                    "PRIMARY KEY (scenario_id, sku_id)"
+                    ")"
                 )
-                for product in self._products:
-                    initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
+                inv_columns = {
+                    str(col["name"])
+                    for col in conn.execute("PRAGMA table_info(inventory_state)").fetchall()
+                }
+                if "backroom_stock" not in inv_columns:
                     conn.execute(
+                        "ALTER TABLE inventory_state "
+                        "ADD COLUMN backroom_stock INTEGER NOT NULL DEFAULT 0"
+                    )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS processed_events ("
+                    "event_id TEXT PRIMARY KEY, "
+                    "scenario_id TEXT NOT NULL, "
+                    "sku_id TEXT NOT NULL, "
+                    "event_type TEXT NOT NULL, "
+                    "quantity INTEGER NOT NULL, "
+                    "response_json TEXT NOT NULL, "
+                    "created_at_ms INTEGER NOT NULL"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS pending_removal_lots ("
+                    "lot_id TEXT PRIMARY KEY, "
+                    "scenario_id TEXT NOT NULL, "
+                    "sku_id TEXT NOT NULL, "
+                    "remaining_qty INTEGER NOT NULL CHECK (remaining_qty >= 0), "
+                    "confidence REAL NOT NULL, "
+                    "created_at_ms INTEGER NOT NULL, "
+                    "expires_at_ms INTEGER NOT NULL, "
+                    "alerted INTEGER NOT NULL DEFAULT 0"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS alerts ("
+                    "alert_id TEXT PRIMARY KEY, "
+                    "scenario_id TEXT NOT NULL, "
+                    "sku_id TEXT NOT NULL, "
+                    "product_name TEXT NOT NULL, "
+                    "bay_id TEXT NOT NULL, "
+                    "alert_kind TEXT NOT NULL, "
+                    "status TEXT NOT NULL, "
+                    "quantity INTEGER NOT NULL, "
+                    "confidence REAL NOT NULL, "
+                    "message TEXT NOT NULL, "
+                    "created_at_ms INTEGER NOT NULL, "
+                    "resolved_at_ms INTEGER, "
+                    "resolution_note TEXT"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS ab_metrics ("
+                    "scenario_id TEXT PRIMARY KEY, "
+                    "erp_blind_stockouts INTEGER NOT NULL DEFAULT 0, "
+                    "erp_lost_revenue_clp INTEGER NOT NULL DEFAULT 0, "
+                    "goodstock_rescued_sales INTEGER NOT NULL DEFAULT 0, "
+                    "goodstock_rescued_revenue_clp INTEGER NOT NULL DEFAULT 0, "
+                    "prevented_online_oversells INTEGER NOT NULL DEFAULT 0, "
+                    "completed_restocks INTEGER NOT NULL DEFAULT 0, "
+                    "engine_latency_ms REAL NOT NULL DEFAULT 0.0"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS restock_assignments ("
+                    "scenario_id TEXT NOT NULL, "
+                    "sku_id TEXT NOT NULL, "
+                    "status TEXT NOT NULL, "
+                    "dispatched_at_ms INTEGER, "
+                    "PRIMARY KEY (scenario_id, sku_id)"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS store_settings ("
+                    "scenario_id TEXT PRIMARY KEY, "
+                    "reconciliation_window_seconds INTEGER NOT NULL, "
+                    "low_confidence_threshold REAL NOT NULL, "
+                    "shopper_sim_enabled INTEGER NOT NULL DEFAULT 1, "
+                    "updated_at_ms INTEGER NOT NULL"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS metrics_history ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "scenario_id TEXT NOT NULL, "
+                    "seq INTEGER NOT NULL, "
+                    "ts_ms INTEGER NOT NULL, "
+                    "erp_blind_stockouts INTEGER NOT NULL, "
+                    "erp_lost_revenue_clp INTEGER NOT NULL, "
+                    "goodstock_rescued_revenue_clp INTEGER NOT NULL, "
+                    "completed_restocks INTEGER NOT NULL, "
+                    "total_cbar_clp INTEGER NOT NULL"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS operator_sessions ("
+                    "session_id TEXT PRIMARY KEY, "
+                    "operator_name TEXT NOT NULL, "
+                    "role TEXT NOT NULL, "
+                    "store_name TEXT NOT NULL, "
+                    "active INTEGER NOT NULL DEFAULT 1, "
+                    "updated_at_ms INTEGER NOT NULL"
+                    ")"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_metrics_history_scenario_id "
+                    "ON metrics_history (scenario_id, id DESC)"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO operator_sessions ("
+                    "session_id, operator_name, role, store_name, active, updated_at_ms"
+                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        "default",
+                        "Operador Turno",
+                        "SUPERVISOR",
+                        self._catalog.store_name,
+                        1,
+                        now_ms,
+                    ),
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_pending_lots_fifo "
+                    "ON pending_removal_lots (scenario_id, sku_id, created_at_ms)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_alerts_scenario_created "
+                    "ON alerts (scenario_id, created_at_ms DESC)"
+                )
+
+                for scenario_id in SCENARIO_IDS:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO scenario_seq (scenario_id, seq) VALUES (?, 0)",
+                        (scenario_id,),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ab_metrics (scenario_id) VALUES (?)",
+                        (scenario_id,),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO store_settings ("
+                        "scenario_id, reconciliation_window_seconds, "
+                        "low_confidence_threshold, shopper_sim_enabled, updated_at_ms"
+                        ") VALUES (?, ?, ?, ?, ?)",
                         (
-                            "INSERT OR IGNORE INTO inventory_state ("
-                            "scenario_id, sku_id, erp_stock, accounting_stock, "
-                            "observed_shelf_stock, pending_removals, active_reservations, "
-                            "available_online, estimated_cart_stock, stockout_probability, "
-                            "updated_at_ms"
-                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                        ),
-                        (
-                            initial_state.scenario_id,
-                            initial_state.sku_id,
-                            initial_state.erp_stock,
-                            initial_state.accounting_stock,
-                            initial_state.observed_shelf_stock,
-                            initial_state.pending_removals,
-                            initial_state.active_reservations,
-                            initial_state.available_online,
-                            initial_state.estimated_cart_stock,
-                            initial_state.stockout_probability,
-                            initial_state.updated_at_ms,
+                            scenario_id,
+                            self._catalog.reconciliation_window_seconds,
+                            self._catalog.low_confidence_threshold,
+                            1 if scenario_id == "sim_lider" else 0,
+                            now_ms,
                         ),
                     )
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+                    for product in self._products:
+                        initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
+                        conn.execute(
+                            (
+                                "INSERT OR IGNORE INTO inventory_state ("
+                                "scenario_id, sku_id, erp_stock, accounting_stock, "
+                                "observed_shelf_stock, pending_removals, backroom_stock, "
+                                "active_reservations, available_online, estimated_cart_stock, "
+                                "stockout_probability, updated_at_ms"
+                                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                            ),
+                            (
+                                initial_state.scenario_id,
+                                initial_state.sku_id,
+                                initial_state.erp_stock,
+                                initial_state.accounting_stock,
+                                initial_state.observed_shelf_stock,
+                                initial_state.pending_removals,
+                                initial_state.backroom_stock,
+                                initial_state.active_reservations,
+                                initial_state.available_online,
+                                initial_state.estimated_cart_stock,
+                                initial_state.stockout_probability,
+                                initial_state.updated_at_ms,
+                            ),
+                        )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
-        self._load_all_into_ram(conn)
+            self._load_all_into_ram(conn)
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, _init_sync)
 
     async def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        def _close_sync() -> None:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(self._executor, _close_sync)
+        finally:
+            self._executor.shutdown(wait=True)
 
     def get_products(self) -> list[ProductSpec]:
         return list(self._products)
@@ -479,13 +714,19 @@ class SqliteInventoryRepository:
         self._require_scenario(scenario_id)
         return self._seqs[scenario_id]
 
+    def get_assignments(
+        self,
+        scenario_id: ScenarioId,
+    ) -> dict[str, tuple[AssignmentStatus, int | None]]:
+        self._require_scenario(scenario_id)
+        return dict(self._assignments[scenario_id])
+
     async def apply_event(
         self,
         event: StoreEventPayload,
         now_ms: int | None = None,
     ) -> EventIngestResponse:
         self._require_scenario(event.scenario_id)
-        conn = self._require_conn()
         ts = (
             now_ms
             if now_ms is not None
@@ -493,16 +734,35 @@ class SqliteInventoryRepository:
         )
 
         async with self._locks[event.scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            existing_assign = self._assignments[event.scenario_id].get(event.sku_id)
+            scenario_settings = self._settings[event.scenario_id]
+
+            def _tx(
+                conn: sqlite3.Connection,
+            ) -> tuple[
+                EventIngestResponse,
+                SkuInventoryState | None,
+                bool,
+                tuple[AssignmentStatus, int | None] | None,
+                ReconciliationAlert | None,
+                ABMetrics | None,
+                int | None,
+            ]:
                 existing = conn.execute(
                     "SELECT response_json FROM processed_events WHERE event_id = ?",
                     (event.event_id,),
                 ).fetchone()
                 if existing is not None:
-                    conn.execute("COMMIT")
                     stored = EventIngestResponse.model_validate_json(str(existing["response_json"]))
-                    return stored.model_copy(update={"deduplicated": True})
+                    return (
+                        stored.model_copy(update={"deduplicated": True}),
+                        None,
+                        False,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
 
                 product = self._require_product(event.sku_id)
                 current = self._load_sku_state(conn, event.scenario_id, event.sku_id)
@@ -510,7 +770,7 @@ class SqliteInventoryRepository:
                     current=current,
                     event=event,
                     product=product,
-                    low_confidence_threshold=self._catalog.low_confidence_threshold,
+                    low_confidence_threshold=scenario_settings.low_confidence_threshold,
                     now_ms=ts,
                 )
 
@@ -525,7 +785,7 @@ class SqliteInventoryRepository:
                     )
 
                 if outcome.new_pending_removal_qty > 0:
-                    expires_at_ms = ts + self._catalog.reconciliation_window_seconds * 1000
+                    expires_at_ms = ts + scenario_settings.reconciliation_window_seconds * 1000
                     conn.execute(
                         (
                             "INSERT INTO pending_removal_lots ("
@@ -563,7 +823,34 @@ class SqliteInventoryRepository:
                     )
                     self._insert_alert(conn, generated_alert)
 
-                restock_delta = 1 if event.event_type == "RESTOCK_COMPLETED" else 0
+                completed_via_replenish = (
+                    event.event_type == "SHELF_REPLENISH"
+                    and outcome.next_state.observed_shelf_stock >= product.shelf_capacity
+                )
+                assignment_next: tuple[AssignmentStatus, int | None] | None = None
+                clear_assignment = False
+                if event.event_type in ("RESTOCK_COMPLETED", "SHELF_REPLENISH"):
+                    if outcome.next_state.observed_shelf_stock >= product.shelf_capacity:
+                        conn.execute(
+                            "DELETE FROM restock_assignments WHERE scenario_id = ? AND sku_id = ?",
+                            (event.scenario_id, event.sku_id),
+                        )
+                        clear_assignment = True
+                    elif (
+                        event.event_type == "SHELF_REPLENISH"
+                        and existing_assign is not None
+                        and existing_assign[0] == "DISPATCHED"
+                    ):
+                            conn.execute(
+                                "UPDATE restock_assignments SET status = 'RESTOCKING' "
+                                "WHERE scenario_id = ? AND sku_id = ?",
+                                (event.scenario_id, event.sku_id),
+                            )
+                            assignment_next = ("RESTOCKING", existing_assign[1])
+
+                restock_delta = (
+                    1 if (event.event_type == "RESTOCK_COMPLETED" or completed_via_replenish) else 0
+                )
                 blind_delta = outcome.erp_blind_stockout_delta
                 next_metrics: ABMetrics | None = None
                 if restock_delta > 0 or blind_delta > 0:
@@ -604,20 +891,41 @@ class SqliteInventoryRepository:
                         ts,
                     ),
                 )
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (
+                    response,
+                    outcome.next_state,
+                    clear_assignment,
+                    assignment_next,
+                    generated_alert,
+                    next_metrics,
+                    next_seq,
+                )
 
-            self._inventory[event.scenario_id][event.sku_id] = outcome.next_state
+            (
+                response,
+                next_state,
+                clear_assignment,
+                assignment_next,
+                generated_alert,
+                next_metrics,
+                next_seq,
+            ) = await self._run_db(_tx)
+            if next_state is None:
+                return response
+
+            self._inventory[event.scenario_id][event.sku_id] = next_state
+            if clear_assignment:
+                self._assignments[event.scenario_id].pop(event.sku_id, None)
+            elif assignment_next is not None:
+                self._assignments[event.scenario_id][event.sku_id] = assignment_next
             if generated_alert is not None:
                 self._alerts[event.scenario_id].insert(0, generated_alert)
             if next_metrics is not None:
                 self._metrics[event.scenario_id] = next_metrics.model_copy(
                     update={"engine_latency_ms": self._metrics[event.scenario_id].engine_latency_ms}
                 )
-            self._seqs[event.scenario_id] = next_seq
+            if next_seq is not None:
+                self._seqs[event.scenario_id] = next_seq
             return response
 
     async def reserve_checkout_item(
@@ -630,25 +938,22 @@ class SqliteInventoryRepository:
     ) -> tuple[bool, SkuInventoryState, int, bool]:
         self._require_scenario(scenario_id)
         product = self._require_product(sku_id)
-        conn = self._require_conn()
         ts = self._resolve_now_ms(now_ms)
         event_id = f"checkout:{idempotency_key}:{sku_id}"
 
         async with self._locks[scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            cached_state = self._inventory[scenario_id][sku_id]
+            cached_seq = self._seqs[scenario_id]
+
+            def _tx(
+                conn: sqlite3.Connection,
+            ) -> tuple[bool, SkuInventoryState, int | None, ABMetrics | None, bool]:
                 existing = conn.execute(
                     "SELECT response_json FROM processed_events WHERE event_id = ?",
                     (event_id,),
                 ).fetchone()
                 if existing is not None:
-                    conn.execute("COMMIT")
-                    return (
-                        True,
-                        self._inventory[scenario_id][sku_id],
-                        self._seqs[scenario_id],
-                        True,
-                    )
+                    return (True, cached_state, None, None, True)
 
                 current = self._load_sku_state(conn, scenario_id, sku_id)
                 if current.available_online >= quantity:
@@ -695,11 +1000,7 @@ class SqliteInventoryRepository:
                             ts,
                         ),
                     )
-                    conn.execute("COMMIT")
-
-                    self._inventory[scenario_id][sku_id] = outcome.next_state
-                    self._seqs[scenario_id] = next_seq
-                    return (True, outcome.next_state, next_seq, False)
+                    return (True, outcome.next_state, next_seq, None, False)
 
                 updated_metrics: ABMetrics | None = None
                 if current.erp_stock >= quantity:
@@ -716,17 +1017,22 @@ class SqliteInventoryRepository:
                     )
                     updated_metrics = self._load_metrics_row(conn, scenario_id)
 
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (False, current, None, updated_metrics, False)
 
+            reserved, state_result, next_seq, updated_metrics, deduplicated = await self._run_db(
+                _tx
+            )
+            if deduplicated:
+                return (True, cached_state, cached_seq, True)
+            if reserved and next_seq is not None:
+                self._inventory[scenario_id][sku_id] = state_result
+                self._seqs[scenario_id] = next_seq
+                return (True, state_result, next_seq, False)
             if updated_metrics is not None:
                 self._metrics[scenario_id] = updated_metrics.model_copy(
                     update={"engine_latency_ms": self._metrics[scenario_id].engine_latency_ms}
                 )
-            return (False, current, self._seqs[scenario_id], False)
+            return (False, state_result, cached_seq, False)
 
     async def record_substitute_accepted(
         self,
@@ -735,28 +1041,22 @@ class SqliteInventoryRepository:
     ) -> AcceptSubstituteResponse:
         self._require_scenario(request.scenario_id)
         product = self._require_product(request.substitute_sku_id)
-        conn = self._require_conn()
         ts = self._resolve_now_ms(now_ms)
         event_id = f"sub:{request.order_id}:{request.substitute_sku_id}"
         saved_revenue = request.discounted_price_clp * request.quantity
 
         async with self._locks[request.scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            cached_seq = self._seqs[request.scenario_id]
+
+            def _tx(
+                conn: sqlite3.Connection,
+            ) -> tuple[bool, SkuInventoryState | None, ABMetrics | None, int]:
                 existing = conn.execute(
                     "SELECT response_json FROM processed_events WHERE event_id = ?",
                     (event_id,),
                 ).fetchone()
                 if existing is not None:
-                    conn.execute("COMMIT")
-                    return AcceptSubstituteResponse(
-                        order_id=request.order_id,
-                        scenario_id=request.scenario_id,
-                        substitute_sku_id=request.substitute_sku_id,
-                        reserved_qty=request.quantity,
-                        saved_revenue_clp=saved_revenue,
-                        seq=self._seqs[request.scenario_id],
-                    )
+                    return (True, None, None, cached_seq)
 
                 current = self._load_sku_state(
                     conn,
@@ -817,17 +1117,18 @@ class SqliteInventoryRepository:
                         ts,
                     ),
                 )
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (False, outcome.next_state, updated_metrics, next_seq)
 
-            self._inventory[request.scenario_id][request.substitute_sku_id] = outcome.next_state
-            self._metrics[request.scenario_id] = updated_metrics.model_copy(
-                update={"engine_latency_ms": self._metrics[request.scenario_id].engine_latency_ms}
-            )
-            self._seqs[request.scenario_id] = next_seq
+            deduplicated, next_state, updated_metrics, next_seq = await self._run_db(_tx)
+            if not deduplicated and next_state is not None and updated_metrics is not None:
+                self._inventory[request.scenario_id][request.substitute_sku_id] = next_state
+                self._metrics[request.scenario_id] = updated_metrics.model_copy(
+                    update={
+                        "engine_latency_ms": self._metrics[request.scenario_id].engine_latency_ms
+                    }
+                )
+                self._seqs[request.scenario_id] = next_seq
+
             return AcceptSubstituteResponse(
                 order_id=request.order_id,
                 scenario_id=request.scenario_id,
@@ -844,12 +1145,12 @@ class SqliteInventoryRepository:
         now_ms: int | None = None,
     ) -> tuple[ReconciliationAlert, SkuInventoryState, int]:
         self._require_scenario(request.scenario_id)
-        conn = self._require_conn()
         ts = self._resolve_now_ms(now_ms)
 
         async with self._locks[request.scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            def _tx(
+                conn: sqlite3.Connection,
+            ) -> tuple[ReconciliationAlert, SkuInventoryState, int]:
                 row = conn.execute(
                     "SELECT * FROM alerts WHERE alert_id = ? AND scenario_id = ?",
                     (alert_id, request.scenario_id),
@@ -893,13 +1194,10 @@ class SqliteInventoryRepository:
                     ),
                 )
                 next_seq = self._increment_seq(conn, request.scenario_id)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (resolved_alert, next_state, next_seq)
 
-            self._inventory[request.scenario_id][alert.sku_id] = next_state
+            resolved_alert, next_state, next_seq = await self._run_db(_tx)
+            self._inventory[request.scenario_id][resolved_alert.sku_id] = next_state
             self._alerts[request.scenario_id] = [
                 resolved_alert if existing.alert_id == alert_id else existing
                 for existing in self._alerts[request.scenario_id]
@@ -913,12 +1211,10 @@ class SqliteInventoryRepository:
         now_ms: int | None = None,
     ) -> list[ReconciliationAlert]:
         self._require_scenario(scenario_id)
-        conn = self._require_conn()
         ts = self._resolve_now_ms(now_ms)
 
         async with self._locks[scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            def _tx(conn: sqlite3.Connection) -> tuple[list[ReconciliationAlert], int | None]:
                 rows = conn.execute(
                     (
                         "SELECT lot_id, sku_id, remaining_qty, confidence "
@@ -930,8 +1226,7 @@ class SqliteInventoryRepository:
                     (scenario_id, ts),
                 ).fetchall()
                 if not rows:
-                    conn.execute("COMMIT")
-                    return []
+                    return ([], None)
 
                 created_alerts: list[ReconciliationAlert] = []
                 for row in rows:
@@ -954,15 +1249,16 @@ class SqliteInventoryRepository:
                     created_alerts.append(alert)
 
                 next_seq = self._increment_seq(conn, scenario_id)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (created_alerts, next_seq)
+
+            created_alerts, next_seq = await self._run_db(_tx)
+            if not created_alerts:
+                return []
 
             for alert in created_alerts:
                 self._alerts[scenario_id].insert(0, alert)
-            self._seqs[scenario_id] = next_seq
+            if next_seq is not None:
+                self._seqs[scenario_id] = next_seq
             return created_alerts
 
     async def update_engine_projections(
@@ -1006,12 +1302,10 @@ class SqliteInventoryRepository:
         now_ms: int | None = None,
     ) -> ScenarioResetResponse:
         self._require_scenario(scenario_id)
-        conn = self._require_conn()
         ts = self._resolve_now_ms(now_ms)
 
         async with self._locks[scenario_id]:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            def _tx(conn: sqlite3.Connection) -> tuple[dict[str, SkuInventoryState], int]:
                 conn.execute(
                     "DELETE FROM inventory_state WHERE scenario_id = ?",
                     (scenario_id,),
@@ -1033,6 +1327,14 @@ class SqliteInventoryRepository:
                     (scenario_id,),
                 )
                 conn.execute(
+                    "DELETE FROM restock_assignments WHERE scenario_id = ?",
+                    (scenario_id,),
+                )
+                conn.execute(
+                    "DELETE FROM metrics_history WHERE scenario_id = ?",
+                    (scenario_id,),
+                )
+                conn.execute(
                     "INSERT INTO ab_metrics (scenario_id) VALUES (?)",
                     (scenario_id,),
                 )
@@ -1044,18 +1346,263 @@ class SqliteInventoryRepository:
                     seeded_states[product.sku_id] = initial_state
 
                 next_seq = self._increment_seq(conn, scenario_id)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                return (seeded_states, next_seq)
 
+            seeded_states, next_seq = await self._run_db(_tx)
             self._inventory[scenario_id] = seeded_states
             self._alerts[scenario_id] = []
             self._metrics[scenario_id] = self._default_metrics(scenario_id)
+            self._metrics_history[scenario_id] = []
+            self._assignments[scenario_id] = {}
             self._seqs[scenario_id] = next_seq
             return ScenarioResetResponse(
                 scenario_id=scenario_id,
                 seq=next_seq,
                 sku_count=len(seeded_states),
             )
+
+    async def dispatch_restock(
+        self,
+        scenario_id: ScenarioId,
+        sku_id: str,
+        now_ms: int | None = None,
+    ) -> RestockDispatchResponse:
+        self._require_scenario(scenario_id)
+        self._require_product(sku_id)
+        ts = self._resolve_now_ms(now_ms)
+
+        async with self._locks[scenario_id]:
+            existing = self._assignments[scenario_id].get(sku_id)
+            if existing is not None and existing[0] != "IDLE":
+                return RestockDispatchResponse(
+                    scenario_id=scenario_id,
+                    sku_id=sku_id,
+                    assignment_status=existing[0],
+                    seq=self._seqs[scenario_id],
+                )
+
+            def _tx(conn: sqlite3.Connection) -> int:
+                conn.execute(
+                    (
+                        "INSERT INTO restock_assignments "
+                        "(scenario_id, sku_id, status, dispatched_at_ms) "
+                        "VALUES (?, ?, 'DISPATCHED', ?) "
+                        "ON CONFLICT(scenario_id, sku_id) DO UPDATE SET "
+                        "status = 'DISPATCHED', dispatched_at_ms = excluded.dispatched_at_ms"
+                    ),
+                    (scenario_id, sku_id, ts),
+                )
+                return self._increment_seq(conn, scenario_id)
+
+            next_seq = await self._run_db(_tx)
+            self._assignments[scenario_id][sku_id] = ("DISPATCHED", ts)
+            self._seqs[scenario_id] = next_seq
+            return RestockDispatchResponse(
+                scenario_id=scenario_id,
+                sku_id=sku_id,
+                assignment_status="DISPATCHED",
+                seq=next_seq,
+            )
+
+    async def set_assignment_status(
+        self,
+        scenario_id: ScenarioId,
+        sku_id: str,
+        status: AssignmentStatus,
+    ) -> int:
+        self._require_scenario(scenario_id)
+        async with self._locks[scenario_id]:
+            existing = self._assignments[scenario_id].get(sku_id)
+            if existing is None and status != "IDLE":
+                return self._seqs[scenario_id]
+
+            def _tx(conn: sqlite3.Connection) -> int:
+                if status == "IDLE":
+                    conn.execute(
+                        "DELETE FROM restock_assignments WHERE scenario_id = ? AND sku_id = ?",
+                        (scenario_id, sku_id),
+                    )
+                else:
+                    conn.execute(
+                        (
+                            "UPDATE restock_assignments SET status = ? "
+                            "WHERE scenario_id = ? AND sku_id = ?"
+                        ),
+                        (status, scenario_id, sku_id),
+                    )
+                return self._increment_seq(conn, scenario_id)
+
+            next_seq = await self._run_db(_tx)
+            if status == "IDLE":
+                self._assignments[scenario_id].pop(sku_id, None)
+            elif existing is not None:
+                self._assignments[scenario_id][sku_id] = (status, existing[1])
+            self._seqs[scenario_id] = next_seq
+            return next_seq
+
+    async def cancel_restock_dispatch(
+        self,
+        scenario_id: ScenarioId,
+        sku_id: str,
+    ) -> RestockDispatchResponse:
+        self._require_scenario(scenario_id)
+        self._require_product(sku_id)
+        next_seq = await self.set_assignment_status(scenario_id, sku_id, "IDLE")
+        return RestockDispatchResponse(
+            scenario_id=scenario_id,
+            sku_id=sku_id,
+            assignment_status="IDLE",
+            seq=next_seq,
+        )
+
+    def get_settings(self, scenario_id: ScenarioId) -> StoreSettings:
+        self._require_scenario(scenario_id)
+        return self._settings[scenario_id]
+
+    async def update_settings(
+        self,
+        request: UpdateStoreSettingsRequest,
+        now_ms: int | None = None,
+    ) -> StoreSettings:
+        self._require_scenario(request.scenario_id)
+        ts = self._resolve_now_ms(now_ms)
+        next_settings = StoreSettings(
+            scenario_id=request.scenario_id,
+            reconciliation_window_seconds=request.reconciliation_window_seconds,
+            low_confidence_threshold=request.low_confidence_threshold,
+            shopper_sim_enabled=request.shopper_sim_enabled,
+            updated_at_ms=ts,
+        )
+        async with self._locks[request.scenario_id]:
+            def _tx(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    (
+                        "INSERT INTO store_settings ("
+                        "scenario_id, reconciliation_window_seconds, "
+                        "low_confidence_threshold, shopper_sim_enabled, updated_at_ms"
+                        ") VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(scenario_id) DO UPDATE SET "
+                        "reconciliation_window_seconds = excluded.reconciliation_window_seconds, "
+                        "low_confidence_threshold = excluded.low_confidence_threshold, "
+                        "shopper_sim_enabled = excluded.shopper_sim_enabled, "
+                        "updated_at_ms = excluded.updated_at_ms"
+                    ),
+                    (
+                        next_settings.scenario_id,
+                        next_settings.reconciliation_window_seconds,
+                        next_settings.low_confidence_threshold,
+                        1 if next_settings.shopper_sim_enabled else 0,
+                        next_settings.updated_at_ms,
+                    ),
+                )
+
+            await self._run_db(_tx)
+            self._settings[request.scenario_id] = next_settings
+            return next_settings
+
+    def get_metrics_history(self, scenario_id: ScenarioId) -> list[MetricsHistoryPoint]:
+        self._require_scenario(scenario_id)
+        return list(self._metrics_history[scenario_id])
+
+    async def record_metrics_snapshot(
+        self,
+        scenario_id: ScenarioId,
+        total_cbar_clp: int,
+        now_ms: int | None = None,
+    ) -> None:
+        self._require_scenario(scenario_id)
+        ts = self._resolve_now_ms(now_ms)
+        async with self._locks[scenario_id]:
+            current_seq = self._seqs[scenario_id]
+            history = self._metrics_history[scenario_id]
+            if history and history[-1].seq == current_seq:
+                return
+            metrics = self._metrics[scenario_id]
+            point = MetricsHistoryPoint(
+                scenario_id=scenario_id,
+                seq=current_seq,
+                ts_ms=ts,
+                erp_blind_stockouts=metrics.erp_blind_stockouts,
+                erp_lost_revenue_clp=metrics.erp_lost_revenue_clp,
+                goodstock_rescued_revenue_clp=metrics.goodstock_rescued_revenue_clp,
+                completed_restocks=metrics.completed_restocks,
+                total_cbar_clp=max(0, total_cbar_clp),
+            )
+
+            def _tx(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    (
+                        "INSERT INTO metrics_history ("
+                        "scenario_id, seq, ts_ms, erp_blind_stockouts, "
+                        "erp_lost_revenue_clp, goodstock_rescued_revenue_clp, "
+                        "completed_restocks, total_cbar_clp"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        point.scenario_id,
+                        point.seq,
+                        point.ts_ms,
+                        point.erp_blind_stockouts,
+                        point.erp_lost_revenue_clp,
+                        point.goodstock_rescued_revenue_clp,
+                        point.completed_restocks,
+                        point.total_cbar_clp,
+                    ),
+                )
+                conn.execute(
+                    (
+                        "DELETE FROM metrics_history WHERE scenario_id = ? AND id NOT IN ("
+                        "SELECT id FROM metrics_history WHERE scenario_id = ? "
+                        "ORDER BY id DESC LIMIT 60)"
+                    ),
+                    (scenario_id, scenario_id),
+                )
+
+            await self._run_db(_tx)
+            next_history = [*history, point][-60:]
+            self._metrics_history[scenario_id] = next_history
+
+    def get_session(self) -> OperatorSession:
+        return self._session
+
+    async def update_session(
+        self,
+        request: UpdateSessionRequest,
+        now_ms: int | None = None,
+    ) -> OperatorSession:
+        ts = self._resolve_now_ms(now_ms)
+        next_session = OperatorSession(
+            session_id="default",
+            operator_name=request.operator_name.strip() or "Operador Turno",
+            role=request.role,
+            store_name=request.store_name.strip() or self._catalog.store_name,
+            active=request.active,
+            updated_at_ms=ts,
+        )
+        async with self._session_lock:
+            def _tx(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    (
+                        "INSERT INTO operator_sessions ("
+                        "session_id, operator_name, role, store_name, active, updated_at_ms"
+                        ") VALUES (?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(session_id) DO UPDATE SET "
+                        "operator_name = excluded.operator_name, "
+                        "role = excluded.role, "
+                        "store_name = excluded.store_name, "
+                        "active = excluded.active, "
+                        "updated_at_ms = excluded.updated_at_ms"
+                    ),
+                    (
+                        next_session.session_id,
+                        next_session.operator_name,
+                        next_session.role,
+                        next_session.store_name,
+                        1 if next_session.active else 0,
+                        next_session.updated_at_ms,
+                    ),
+                )
+
+            await self._run_db(_tx)
+            self._session = next_session
+            return next_session

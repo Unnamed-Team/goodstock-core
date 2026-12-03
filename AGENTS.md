@@ -32,10 +32,11 @@ This document establishes general coding standards, engineering rules, and contr
    - Sample or testing data must live exclusively in database seed scripts or dedicated test fixtures.
    - Endpoints and services must query real data sources, compute real values, or return clean null/empty states.
 
-7. **API Contract Completeness & Synchronization**:
-   - Keep the API specification/contract 100% complete and synchronized with the implementation at all times.
-   - Every endpoint, parameter, request body, response payload, enum, and status code must be formally typed and documented without anonymous inline schemas.
-   - Regenerate and export the API contract whenever routes or schemas change.
+7. **API Contract Completeness & Layer Order (`DB -> Backend -> OpenAPI -> Frontend`)**:
+   - Follow the mandatory layer priority for every change: **1. DB (`storage/`) -> 2. Backend (`domain/`, `engine/`, `api/`) -> 3. OpenAPI (`just sync-contracts`) -> 4. Frontend (`web/`)**.
+   - Keep the OpenAPI specification (`contracts/openapi.json` and `web/src/gen/openapi.d.ts`) 100% complete and synchronized with FastAPI at all times.
+   - Every endpoint, parameter, request body, response payload, WebSocket schema (`WsEnvelope`, `WsInboundTelemetry`), enum, and error status code must be formally typed and documented without anonymous inline schemas.
+   - Run `just sync-contracts` whenever routes or schemas change before touching frontend consumers.
 
 8. **Conventional Commits, Branching & Pull Requests**:
    - All git commit messages must strictly follow the Conventional Commits specification (`feat`, `fix`, `chore`, `refactor`, `test`, `docs`).

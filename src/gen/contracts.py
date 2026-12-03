@@ -12,6 +12,7 @@ type EventType = Literal[
     "ORDER_DELIVERED",
     "ORDER_CANCELLED",
     "RESTOCK_COMPLETED",
+    "SHELF_REPLENISH",
     "HUMAN_ADJUSTMENT",
     "PHANTOM_INJECTED",
 ]
@@ -43,275 +44,398 @@ type WsFrameType = Literal[
 
 type RescueSource = Literal["gemini_flash", "groq_fast", "deterministic_ram"]
 
+type AssignmentStatus = Literal["IDLE", "DISPATCHED", "RESTOCKING"]
+
 
 class Vec3(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:Vec3"},
+    )
 
-    x: float
-    y: float
-    z: float
+    x: float = Field(description="axis:X; unit:meters")
+    y: float = Field(description="axis:Y; unit:meters")
+    z: float = Field(description="axis:Z; unit:meters")
 
 
 class BackroomOrigin(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:BackroomOrigin"},
+    )
 
-    x: float
-    y: float
-    z: float
-    label: str
+    x: float = Field(description="axis:X; unit:meters")
+    y: float = Field(description="axis:Y; unit:meters")
+    z: float = Field(description="axis:Z; unit:meters")
+    label: str = Field(description="token:display_label")
 
 
 class CameraAnchor(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CameraAnchor"},
+    )
 
-    camera_id: str
-    label: str
-    position: Vec3
-    look_at: Vec3
-    reference_frame_url: str
+    camera_id: str = Field(description="id:camera_sensor_id")
+    label: str = Field(description="token:display_label")
+    position: Vec3 = Field(description="ref:Vec3; world_coordinates")
+    look_at: Vec3 = Field(description="ref:Vec3; target_coordinates")
+    reference_frame_url: str = Field(description="uri:camera_reference_frame")
 
 
 class BayAnchor(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:BayAnchor"},
+    )
 
-    bay_id: str
-    aisle: str
-    camera_id: str
-    sku_ids: list[str]
-    bounds_min: Vec3
-    bounds_max: Vec3
-    camera_focus: Vec3
-    route_waypoints: list[Vec3]
+    bay_id: str = Field(description="id:shelf_bay_identifier")
+    aisle: str = Field(description="loc:aisle_zone_label")
+    camera_id: str = Field(description="id:camera_sensor_id")
+    sku_ids: list[str] = Field(description="list:ProductSpec.sku_id")
+    bounds_min: Vec3 = Field(description="ref:Vec3; aabb_min")
+    bounds_max: Vec3 = Field(description="ref:Vec3; aabb_max")
+    camera_focus: Vec3 = Field(description="ref:Vec3; bay_focus_point")
+    route_waypoints: list[Vec3] = Field(description="list:Vec3; backroom_to_bay_path")
 
 
 class StoreAnchorsContract(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:StoreAnchorsContract"},
+    )
 
-    scene_id: str
-    spz_asset_url: str
-    backroom_origin: BackroomOrigin
-    cameras: list[CameraAnchor]
-    bays: list[BayAnchor]
+    scene_id: str = Field(description="id:3d_scene_identifier")
+    spz_asset_url: str = Field(description="uri:scene_asset_endpoint")
+    backroom_origin: BackroomOrigin = Field(description="ref:BackroomOrigin; 3d_spawn_anchor")
+    cameras: list[CameraAnchor] = Field(description="list:CameraAnchor")
+    bays: list[BayAnchor] = Field(description="list:BayAnchor")
 
 
 class ProductSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:ProductSpec"},
+    )
 
-    sku_id: str
-    name: str
-    brand: str
-    category: str
-    price_clp: int
-    unit_margin_clp: int
-    shelf_capacity: int
-    initial_stock: int
-    bay_id: str
-    aisle: str
-    aisle_distance_m: float
-    restock_seconds: int
-    hourly_velocity: float
-    substitute_sku_ids: list[str]
-    image_slug: str
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    name: str = Field(description="str:product_name")
+    brand: str = Field(description="str:product_brand")
+    category: str = Field(description="str:taxonomy_category")
+    price_clp: int = Field(description="unit:CLP; unit_retail_price")
+    unit_margin_clp: int = Field(description="unit:CLP; unit_gross_margin")
+    shelf_capacity: int = Field(description="unit:units; max_visible_shelf_capacity")
+    initial_stock: int = Field(description="unit:units; initial_seed_stock")
+    bay_id: str = Field(description="id:shelf_bay_identifier")
+    aisle: str = Field(description="loc:aisle_zone_label")
+    aisle_distance_m: float = Field(description="unit:meters; distance_from_backroom")
+    restock_seconds: int = Field(description="unit:seconds; nominal_service_time")
+    hourly_velocity: float = Field(description="unit:units/hour; demand_rate")
+    substitute_sku_ids: list[str] = Field(
+        description="list:ProductSpec.sku_id; fallback_substitutes",
+    )
+    image_slug: str = Field(description="slug:asset_identifier")
 
 
 class CausalLink(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CausalLink"},
+    )
 
-    trigger_sku_id: str
-    dependent_sku_id: str
-    drop_probability: float
-    rationale: str
+    trigger_sku_id: str = Field(description="ref:ProductSpec.sku_id; causal_trigger")
+    dependent_sku_id: str = Field(description="ref:ProductSpec.sku_id; causal_dependent")
+    drop_probability: float = Field(description="prob:[0.0,1.0]; conditional_basket_drop")
+    rationale: str = Field(description="str:causal_rule_rationale")
 
 
 class CatalogContract(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CatalogContract"},
+    )
 
-    store_id: str
-    store_name: str
-    currency: str
-    reconciliation_window_seconds: int
-    low_confidence_threshold: float
-    products: list[ProductSpec]
-    causal_links: list[CausalLink]
+    store_id: str = Field(description="id:store_identifier")
+    store_name: str = Field(description="str:store_display_name")
+    currency: str = Field(description="iso4217:CLP")
+    reconciliation_window_seconds: int = Field(
+        description="unit:seconds; removal_expiration_window",
+    )
+    low_confidence_threshold: float = Field(description="prob:[0.0,1.0]; vision_review_cutoff")
+    products: list[ProductSpec] = Field(description="list:ProductSpec")
+    causal_links: list[CausalLink] = Field(description="list:CausalLink")
 
 
 class SkuInventoryState(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:SkuInventoryState"},
+    )
 
-    scenario_id: ScenarioId
-    sku_id: str
-    erp_stock: int = Field(ge=0)
-    accounting_stock: int = Field(ge=0)
-    observed_shelf_stock: int = Field(ge=0)
-    pending_removals: int = Field(ge=0)
-    active_reservations: int = Field(ge=0)
-    available_online: int = Field(ge=0)
-    estimated_cart_stock: float = Field(ge=0.0)
-    stockout_probability: float = Field(ge=0.0, le=1.0)
-    updated_at_ms: int
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    erp_stock: int = Field(ge=0, description="unit:units; erp_ledger_stock")
+    accounting_stock: int = Field(ge=0, description="unit:units; internal_accounting_stock")
+    observed_shelf_stock: int = Field(ge=0, description="unit:units; vision_observed_shelf_stock")
+    pending_removals: int = Field(ge=0, description="unit:units; unpurchased_cart_units")
+    backroom_stock: int = Field(default=0, ge=0, description="unit:units; backroom_reserve_stock")
+    active_reservations: int = Field(ge=0, description="unit:units; ecommerce_reserved_stock")
+    available_online: int = Field(ge=0, description="unit:units; online_sellable_stock")
+    estimated_cart_stock: float = Field(
+        ge=0.0,
+        description="unit:units; particle_filter_cart_estimate",
+    )
+    stockout_probability: float = Field(ge=0.0, le=1.0, description="prob:[0.0,1.0]; stockout_risk")
+    updated_at_ms: int = Field(description="epoch_ms; last_state_update")
 
 
 class RestockTask(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:RestockTask"},
+    )
 
-    task_id: str
-    scenario_id: ScenarioId
-    sku_id: str
-    product_name: str
-    bay_id: str
-    aisle: str
-    camera_id: str
-    priority_rank: int
-    urgency: UrgencyLevel
-    units_to_restock: int
-    observed_shelf_stock: int
-    estimated_cart_stock: float
-    stockout_probability: float
-    direct_loss_clp: int
-    cascade_loss_clp: int
-    total_cbar_clp: int
-    affected_companion_skus: list[str]
-    aisle_distance_m: float
-    transport_weight: float
+    task_id: str = Field(description="id:task_identifier")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    product_name: str = Field(description="str:product_display_name")
+    bay_id: str = Field(description="id:shelf_bay_identifier")
+    aisle: str = Field(description="loc:aisle_zone_label")
+    camera_id: str = Field(description="id:camera_sensor_id")
+    priority_rank: int = Field(description="rank:1_based_urgency_order")
+    urgency: UrgencyLevel = Field(description="enum:UrgencyLevel")
+    units_to_restock: int = Field(description="unit:units; capped_missing_shelf_units")
+    observed_shelf_stock: int = Field(description="unit:units; vision_observed_shelf_stock")
+    shelf_capacity: int = Field(description="unit:units; max_visible_shelf_capacity")
+    backroom_stock: int = Field(default=0, description="unit:units; backroom_reserve_stock")
+    pending_removals: int = Field(default=0, description="unit:units; unpurchased_cart_units")
+    store_total_stock: int = Field(
+        default=0,
+        description="unit:units; invariant:shelf+pending+backroom",
+    )
+    assignment_status: AssignmentStatus = Field(default="IDLE", description="enum:AssignmentStatus")
+    dispatched_at_ms: int | None = Field(
+        default=None,
+        description="nullable; epoch_ms; worker_dispatch_timestamp",
+    )
+    estimated_cart_stock: float = Field(description="unit:units; particle_filter_cart_estimate")
+    stockout_probability: float = Field(description="prob:[0.0,1.0]; stockout_risk")
+    direct_loss_clp: int = Field(description="unit:CLP; direct_stockout_risk_loss")
+    cascade_loss_clp: int = Field(description="unit:CLP; dependent_basket_cascade_loss")
+    total_cbar_clp: int = Field(description="unit:CLP; direct+cascade_risk_loss")
+    affected_companion_skus: list[str] = Field(description="list:ProductSpec.sku_id")
+    aisle_distance_m: float = Field(description="unit:meters; distance_from_backroom")
+    transport_weight: float = Field(description="weight:[0.0,1.0]; sinkhorn_allocation_share")
 
 
 class ReconciliationAlert(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:ReconciliationAlert"},
+    )
 
-    alert_id: str
-    scenario_id: ScenarioId
-    sku_id: str
-    product_name: str
-    bay_id: str
-    alert_kind: AlertKind
-    status: AlertStatus
-    quantity: int
-    confidence: float
-    message: str
-    created_at_ms: int
-    resolved_at_ms: int | None = None
-    resolution_note: str | None = None
+    alert_id: str = Field(description="id:reconciliation_alert_identifier")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    product_name: str = Field(description="str:product_display_name")
+    bay_id: str = Field(description="id:shelf_bay_identifier")
+    alert_kind: AlertKind = Field(description="enum:AlertKind")
+    status: AlertStatus = Field(description="enum:status_code")
+    quantity: int = Field(description="unit:units; event_or_line_quantity")
+    confidence: float = Field(description="prob:[0.0,1.0]; detection_confidence")
+    message: str = Field(description="str:operational_message")
+    created_at_ms: int = Field(description="epoch_ms; created_timestamp")
+    resolved_at_ms: int | None = Field(
+        default=None,
+        description="nullable; epoch_ms; resolved_timestamp",
+    )
+    resolution_note: str | None = Field(default=None, description="nullable; str:reviewer_note")
 
 
 class ABMetrics(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:ABMetrics"},
+    )
 
-    scenario_id: ScenarioId
-    erp_blind_stockouts: int
-    erp_lost_revenue_clp: int
-    goodstock_rescued_sales: int
-    goodstock_rescued_revenue_clp: int
-    prevented_online_oversells: int
-    completed_restocks: int
-    engine_latency_ms: float
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    erp_blind_stockouts: int = Field(description="count:blind_stockout_incidents")
+    erp_lost_revenue_clp: int = Field(description="unit:CLP; unprevented_erp_loss")
+    goodstock_rescued_sales: int = Field(description="count:rescued_checkouts")
+    goodstock_rescued_revenue_clp: int = Field(description="unit:CLP; preserved_revenue")
+    prevented_online_oversells: int = Field(description="count:blocked_oversells")
+    completed_restocks: int = Field(description="count:full_shelf_replenishments")
+    engine_latency_ms: float = Field(description="unit:ms; optimizer_tick_latency")
 
 
 class RescueOffer(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:RescueOffer"},
+    )
 
-    original_sku_id: str
-    substitute_sku_id: str
-    substitute_name: str
-    original_price_clp: int
-    discounted_price_clp: int
-    discount_pct: int
-    reason: str
-    source: RescueSource
-    latency_ms: float
+    original_sku_id: str = Field(description="ref:ProductSpec.sku_id; out_of_stock_sku")
+    substitute_sku_id: str = Field(description="ref:ProductSpec.sku_id; proposed_substitute")
+    substitute_name: str = Field(description="str:substitute_display_name")
+    original_price_clp: int = Field(description="unit:CLP; original_unit_price")
+    discounted_price_clp: int = Field(description="unit:CLP; discounted_unit_price")
+    discount_pct: int = Field(description="unit:percent; discount_rate")
+    reason: str = Field(description="str:recommendation_reason")
+    source: RescueSource = Field(description="enum:RescueSource")
+    latency_ms: float = Field(description="unit:ms; rescue_agent_latency")
 
 
 class StoreEventPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:StoreEventPayload"},
+    )
 
-    event_id: str
-    scenario_id: ScenarioId
-    sku_id: str
-    event_type: EventType
-    quantity: int = Field(ge=1)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    camera_id: str | None = None
-    reservation_id: str | None = None
-    timestamp_ms: int | None = None
+    event_id: str = Field(description="id:idempotent_event_key")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    event_type: EventType = Field(description="enum:EventType")
+    quantity: int = Field(ge=1, description="unit:units; event_or_line_quantity")
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="prob:[0.0,1.0]; detection_confidence",
+    )
+    camera_id: str | None = Field(default=None, description="id:camera_sensor_id")
+    reservation_id: str | None = Field(
+        default=None,
+        description="nullable; id:order_reservation_key",
+    )
+    timestamp_ms: int | None = Field(
+        default=None,
+        description="nullable; epoch_ms; client_event_timestamp",
+    )
 
 
 class CartLineItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CartLineItem"},
+    )
 
-    sku_id: str
-    quantity: int = Field(ge=1)
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    quantity: int = Field(ge=1, description="unit:units; event_or_line_quantity")
 
 
 class CheckoutRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CheckoutRequest"},
+    )
 
-    scenario_id: ScenarioId
-    items: list[CartLineItem]
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    items: list[CartLineItem] = Field(description="list:CartLineItem")
 
 
 class CheckoutLineResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CheckoutLineResult"},
+    )
 
-    sku_id: str
-    requested_qty: int
-    reserved_qty: int
-    status: Literal["RESERVED", "RESCUE_OFFERED", "OUT_OF_STOCK"]
-    rescue_offer: RescueOffer | None = None
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    requested_qty: int = Field(description="unit:units; requested_line_qty")
+    reserved_qty: int = Field(description="unit:units; reserved_line_qty")
+    status: Literal["RESERVED", "RESCUE_OFFERED", "OUT_OF_STOCK"] = Field(
+        description="enum:status_code",
+    )
+    rescue_offer: RescueOffer | None = Field(default=None, description="nullable; ref:RescueOffer")
 
 
 class CheckoutResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:CheckoutResponse"},
+    )
 
-    order_id: str
-    scenario_id: ScenarioId
-    approved: bool
-    results: list[CheckoutLineResult]
-    inventory_seq: int
+    order_id: str = Field(description="id:order_identifier")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    approved: bool = Field(description="bool:all_items_reserved")
+    results: list[CheckoutLineResult] = Field(description="list:CheckoutLineResult")
+    inventory_seq: int = Field(description="monotonic:scenario_sequence")
 
 
 class AcceptSubstituteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:AcceptSubstituteRequest"},
+    )
 
-    scenario_id: ScenarioId
-    order_id: str
-    original_sku_id: str
-    substitute_sku_id: str
-    quantity: int = Field(ge=1)
-    discounted_price_clp: int = Field(ge=0)
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    order_id: str = Field(description="id:order_identifier")
+    original_sku_id: str = Field(description="ref:ProductSpec.sku_id; out_of_stock_sku")
+    substitute_sku_id: str = Field(description="ref:ProductSpec.sku_id; proposed_substitute")
+    quantity: int = Field(ge=1, description="unit:units; event_or_line_quantity")
+    discounted_price_clp: int = Field(ge=0, description="unit:CLP; discounted_unit_price")
 
 
 class AlertReviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:AlertReviewRequest"},
+    )
 
-    scenario_id: ScenarioId
-    action: HumanResolutionAction
-    note: str = ""
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    action: HumanResolutionAction = Field(description="enum:HumanResolutionAction")
+    note: str = Field(default="", description="str:resolution_note")
 
 
-class RestockCompleteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class RestockDispatchRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:RestockDispatchRequest"},
+    )
 
-    scenario_id: ScenarioId
-    quantity: int | None = None
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+
+
+class RestockDispatchResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:RestockDispatchResponse"},
+    )
+
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    assignment_status: AssignmentStatus = Field(description="enum:AssignmentStatus")
+    seq: int = Field(description="monotonic:scenario_sequence")
 
 
 class WsInboundTelemetry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:WsInboundTelemetry"},
+    )
 
-    kind: Literal["INGEST_EVENT", "PING", "REQUEST_SNAPSHOT"]
-    scenario_id: ScenarioId
-    last_seq: int = 0
-    event: StoreEventPayload | None = None
+    kind: Literal["INGEST_EVENT", "PING", "REQUEST_SNAPSHOT"] = Field(
+        description="enum:ws_inbound_command",
+    )
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    last_seq: int = Field(default=0, description="monotonic:client_last_seen_seq")
+    event: StoreEventPayload | None = Field(
+        default=None,
+        description="nullable; ref:StoreEventPayload",
+    )
 
 
 class WsEnvelope(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:WsEnvelope"},
+    )
 
-    frame_type: WsFrameType
-    scenario_id: ScenarioId
-    seq: int
-    sent_at_ms: int
-    inventory: list[SkuInventoryState]
-    tasks: list[RestockTask]
-    alerts: list[ReconciliationAlert]
-    metrics: ABMetrics
-    ack_event_id: str | None = None
+    frame_type: WsFrameType = Field(description="enum:WsFrameType")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    seq: int = Field(description="monotonic:scenario_sequence")
+    sent_at_ms: int = Field(description="epoch_ms; server_emit_timestamp")
+    inventory: list[SkuInventoryState] = Field(description="list:SkuInventoryState")
+    tasks: list[RestockTask] = Field(description="list:RestockTask")
+    alerts: list[ReconciliationAlert] = Field(description="list:ReconciliationAlert")
+    metrics: ABMetrics = Field(description="ref:ABMetrics")
+    ack_event_id: str | None = Field(default=None, description="nullable; id:acknowledged_event_id")

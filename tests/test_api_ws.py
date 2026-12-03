@@ -1,3 +1,4 @@
+import json
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -102,19 +103,78 @@ def test_simulate_rush_tasks_alerts_and_restock_flow(
         }
 
         restock_resp = client.post(
-            "/api/tasks/SKU-PAN-COMPLETO/restock",
+            "/api/tasks/SKU-PAN-COMPLETO/dispatch",
             json={"scenario_id": "sim_lider"},
         )
         assert restock_resp.status_code == 200
+        assert restock_resp.json()["assignment_status"] == "DISPATCHED"
+
+        tasks_dispatched = [
+            RestockTask.model_validate(item)
+            for item in client.get("/api/tasks", params={"scenario_id": "sim_lider"}).json()
+        ]
+        pan_dispatched = [t for t in tasks_dispatched if t.sku_id == "SKU-PAN-COMPLETO"]
+        assert len(pan_dispatched) == 1
+        assert pan_dispatched[0].assignment_status == "DISPATCHED"
+
+        cancel_resp = client.post(
+            "/api/tasks/SKU-PAN-COMPLETO/cancel-dispatch",
+            json={"scenario_id": "sim_lider"},
+        )
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["assignment_status"] == "IDLE"
+
+        re_dispatch = client.post(
+            "/api/tasks/SKU-PAN-COMPLETO/dispatch",
+            json={"scenario_id": "sim_lider"},
+        )
+        assert re_dispatch.status_code == 200
+
+        mid_replenish = client.post(
+            "/api/events",
+            json={
+                "event_id": f"cam-mid-{uuid4().hex[:8]}",
+                "scenario_id": "sim_lider",
+                "sku_id": "SKU-PAN-COMPLETO",
+                "event_type": "SHELF_REPLENISH",
+                "quantity": 5,
+                "confidence": 0.96,
+                "camera_id": "CAM-PASILLO-01",
+                "timestamp_ms": int(time.time() * 1000),
+            },
+        )
+        assert mid_replenish.status_code == 200
+        assert mid_replenish.json()["state"]["observed_shelf_stock"] == 6
+
+        tasks_mid = [
+            RestockTask.model_validate(item)
+            for item in client.get("/api/tasks", params={"scenario_id": "sim_lider"}).json()
+        ]
+        pan_mid = [t for t in tasks_mid if t.sku_id == "SKU-PAN-COMPLETO"]
+        assert len(pan_mid) == 1
+        assert pan_mid[0].assignment_status == "RESTOCKING"
+
+        full_capacity = products_by_sku["SKU-PAN-COMPLETO"].shelf_capacity
+        finish_replenish = client.post(
+            "/api/events",
+            json={
+                "event_id": f"cam-full-{uuid4().hex[:8]}",
+                "scenario_id": "sim_lider",
+                "sku_id": "SKU-PAN-COMPLETO",
+                "event_type": "SHELF_REPLENISH",
+                "quantity": full_capacity - 6,
+                "confidence": 0.98,
+                "camera_id": "CAM-PASILLO-01",
+                "timestamp_ms": int(time.time() * 1000),
+            },
+        )
+        assert finish_replenish.status_code == 200
 
         inventory_after = {
             item["sku_id"]: SkuInventoryState.model_validate(item)
             for item in client.get("/api/inventory", params={"scenario_id": "sim_lider"}).json()
         }
-        assert (
-            inventory_after["SKU-PAN-COMPLETO"].observed_shelf_stock
-            == products_by_sku["SKU-PAN-COMPLETO"].shelf_capacity
-        )
+        assert inventory_after["SKU-PAN-COMPLETO"].observed_shelf_stock == full_capacity
 
         metrics_after = ABMetrics.model_validate(
             client.get("/api/metrics", params={"scenario_id": "sim_lider"}).json()
@@ -126,7 +186,11 @@ def test_simulate_rush_tasks_alerts_and_restock_flow(
             for item in client.get("/api/tasks", params={"scenario_id": "sim_lider"}).json()
         ]
         pan_tasks = [t for t in tasks_after if t.sku_id == "SKU-PAN-COMPLETO"]
-        assert len(pan_tasks) == 0
+        assert len(pan_tasks) == 1
+        assert pan_tasks[0].units_to_restock == 0
+        assert pan_tasks[0].observed_shelf_stock == full_capacity
+        assert pan_tasks[0].assignment_status == "IDLE"
+        assert tasks_after[-1].sku_id == "SKU-PAN-COMPLETO"
 
 
 def test_checkout_rescue_and_substitute_acceptance(
@@ -371,3 +435,90 @@ def test_reset_sim_lider_does_not_affect_live_camera(
         }
         assert live_after_reset["SKU-VIENESA-5UN"].observed_shelf_stock == expected_live_vienesa
         assert live_after_reset["SKU-VIENESA-5UN"].pending_removals == 3
+
+
+def test_openapi_contract_completeness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    app = create_app(
+        db_path=tmp_path / f"goodstock_{uuid4().hex[:8]}.db",
+        contracts_dir=CONTRACTS_DIR,
+    )
+    spec = app.openapi()
+    snapshot = json.loads((CONTRACTS_DIR / "openapi.json").read_text(encoding="utf-8"))
+    assert spec == snapshot
+    assert len(spec["servers"]) >= 1
+    assert len(spec["tags"]) == 8
+
+    ws_contract = json.loads((CONTRACTS_DIR / "ws_events.json").read_text(encoding="utf-8"))
+    contract_ops = {
+        (ep["method"].upper(), ep["path"]) for ep in ws_contract["rest_endpoints"]
+    }
+    live_ops: set[tuple[str, str]] = set()
+    for path, methods in spec["paths"].items():
+        for method, op in methods.items():
+            live_ops.add((method.upper(), path))
+            assert op.get("tags")
+            assert op.get("operationId")
+            assert op.get("summary")
+            assert op.get("description")
+    assert live_ops == contract_ops
+
+    schemas = spec["components"]["schemas"]
+    assert "ApiErrorResponse" in schemas
+    assert "WsEnvelope" in schemas
+    assert "WsInboundTelemetry" in schemas
+    assert "CatalogContract" in schemas
+    for schema_name, schema_obj in schemas.items():
+        if schema_name in {"HTTPValidationError", "ValidationError"}:
+            continue
+        props = schema_obj.get("properties", {})
+        for prop_obj in props.values():
+            assert prop_obj.get("description")
+
+
+def test_settings_metrics_history_and_session_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _make_client(tmp_path, monkeypatch) as client:
+        settings_resp = client.get("/api/settings", params={"scenario_id": "sim_lider"})
+        assert settings_resp.status_code == 200
+        assert settings_resp.json()["shopper_sim_enabled"] is True
+
+        upd_settings = client.put(
+            "/api/settings",
+            json={
+                "scenario_id": "sim_lider",
+                "reconciliation_window_seconds": 90,
+                "low_confidence_threshold": 0.72,
+                "shopper_sim_enabled": False,
+            },
+        )
+        assert upd_settings.status_code == 200
+        assert upd_settings.json()["reconciliation_window_seconds"] == 90
+        assert upd_settings.json()["shopper_sim_enabled"] is False
+
+        hist_resp = client.get("/api/metrics/history", params={"scenario_id": "sim_lider"})
+        assert hist_resp.status_code == 200
+        assert len(hist_resp.json()) >= 1
+
+        sess_resp = client.get("/api/session")
+        assert sess_resp.status_code == 200
+        assert sess_resp.json()["role"] == "SUPERVISOR"
+
+        upd_sess = client.put(
+            "/api/session",
+            json={
+                "operator_name": "Camila Soto",
+                "role": "RESTOCKER",
+                "store_name": "Sucursal Centro",
+                "active": True,
+            },
+        )
+        assert upd_sess.status_code == 200
+        assert upd_sess.json()["operator_name"] == "Camila Soto"
+        assert upd_sess.json()["role"] == "RESTOCKER"

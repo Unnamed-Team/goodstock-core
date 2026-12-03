@@ -59,6 +59,7 @@ def build_initial_inventory_state(
 ) -> SkuInventoryState:
     initial_accounting = max(0, product.initial_stock)
     initial_shelf = min(max(0, product.shelf_capacity), initial_accounting)
+    initial_backroom = max(0, product.shelf_capacity * 2)
     available = compute_available_online(
         accounting_stock=initial_accounting,
         observed_shelf_stock=initial_shelf,
@@ -72,6 +73,7 @@ def build_initial_inventory_state(
         accounting_stock=initial_accounting,
         observed_shelf_stock=initial_shelf,
         pending_removals=0,
+        backroom_stock=initial_backroom,
         active_reservations=0,
         available_online=available,
         estimated_cart_stock=0.0,
@@ -108,6 +110,7 @@ def apply_store_event(
     next_accounting = current.accounting_stock
     next_observed = current.observed_shelf_stock
     next_pending = current.pending_removals
+    next_backroom = current.backroom_stock
     next_reservations = current.active_reservations
     matched_pending = 0
     new_pending_qty = 0
@@ -209,7 +212,7 @@ def apply_store_event(
                 )
             next_reservations = current.active_reservations - qty
 
-        case "RESTOCK_COMPLETED":
+        case "RESTOCK_COMPLETED" | "SHELF_REPLENISH":
             added = event.quantity
             next_shelf = min(
                 max(0, product.shelf_capacity),
@@ -218,6 +221,7 @@ def apply_store_event(
             actual_added = max(0, next_shelf - current.observed_shelf_stock)
             next_accounting = current.accounting_stock + actual_added
             next_erp = current.erp_stock + actual_added
+            next_backroom = max(0, current.backroom_stock - actual_added)
             next_observed = next_shelf
 
         case "PHANTOM_INJECTED":
@@ -259,6 +263,7 @@ def apply_store_event(
         accounting_stock=next_accounting,
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
+        backroom_stock=next_backroom,
         active_reservations=next_reservations,
         available_online=next_available,
         estimated_cart_stock=float(next_pending),
@@ -357,6 +362,7 @@ def apply_human_alert_resolution(
         accounting_stock=next_accounting,
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
+        backroom_stock=current.backroom_stock,
         active_reservations=current.active_reservations,
         available_online=next_available,
         estimated_cart_stock=float(next_pending),

@@ -1,28 +1,38 @@
 import asyncio
 import contextlib
 import os
+import random
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated, Any
 from uuid import uuid4
 
 import msgpack
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Path as ApiPath
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from pydantic.json_schema import models_json_schema
 
 from src.api.ws_hub import MessagePackWsHub
-from src.domain.exceptions import GoodStockDomainError, SkuNotFoundError
+from src.domain.exceptions import GoodStockDomainError
 from src.domain.schemas import (
     AcceptSubstituteResponse,
     ApiErrorResponse,
     EventIngestResponse,
     HealthResponse,
+    MetricsHistoryPoint,
+    OperatorSession,
     RushSimulationResponse,
     ScenarioResetResponse,
+    StoreSettings,
+    UpdateSessionRequest,
+    UpdateStoreSettingsRequest,
 )
 from src.engine.causal_basket import CausalBasketEngine
 from src.engine.dark_inventory import ParticleFilterEngine
@@ -38,7 +48,8 @@ from src.gen.contracts import (
     CheckoutResponse,
     ProductSpec,
     ReconciliationAlert,
-    RestockCompleteRequest,
+    RestockDispatchRequest,
+    RestockDispatchResponse,
     RestockTask,
     ScenarioId,
     SkuInventoryState,
@@ -137,6 +148,14 @@ class GoodStockRuntime:
         self.products_by_sku: dict[str, ProductSpec] = {
             product.sku_id: product for product in catalog.products
         }
+        self.bay_to_camera: dict[str, str] = {
+            bay.bay_id: bay.camera_id for bay in anchors.bays
+        }
+        self.restock_workers: dict[tuple[ScenarioId, str], asyncio.Task[None]] = {}
+        self.shopper_sim_enabled: bool = (
+            os.environ.get("GOODSTOCK_ENABLE_SHOPPER_SIM", "1") != "0"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        )
 
     async def recompute_engine(self, scenario_id: ScenarioId) -> list[RestockTask]:
         started = time.perf_counter()
@@ -157,6 +176,7 @@ class GoodStockRuntime:
             estimated_carts=estimated_carts,
             stockout_probs=stockout_probs,
             cbar_map=cbar_map,
+            assignments=self.repo.get_assignments(scenario_id),
         )
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
         await self.repo.update_engine_projections(
@@ -165,6 +185,8 @@ class GoodStockRuntime:
             stockout_probs=stockout_probs,
             engine_latency_ms=elapsed_ms,
         )
+        total_cbar = sum(c.total_cbar_clp for c in cbar_map.values())
+        await self.repo.record_metrics_snapshot(scenario_id, total_cbar)
         self.tasks_cache[scenario_id] = tasks
         return tasks
 
@@ -197,6 +219,37 @@ def _split_quantity(total: int, max_chunk: int) -> list[int]:
         chunks.append(step)
         remaining -= step
     return chunks
+
+
+class _GoodStockFastAPI(FastAPI):
+    def openapi(self) -> dict[str, Any]:
+        if self.openapi_schema is not None:
+            return self.openapi_schema
+        schema = get_openapi(
+            title=self.title,
+            version=self.version,
+            summary=self.summary,
+            description=self.description,
+            routes=self.routes,
+            tags=self.openapi_tags,
+            servers=self.servers,
+        )
+        _, extra_top = models_json_schema(
+            [
+                (WsEnvelope, "validation"),
+                (WsInboundTelemetry, "validation"),
+                (CatalogContract, "validation"),
+            ],
+            ref_template="#/components/schemas/{model}",
+        )
+        extra_defs = extra_top.get("$defs", {})
+        comp_schemas = schema.setdefault("components", {}).setdefault("schemas", {})
+        if isinstance(extra_defs, dict):
+            for name, def_schema in extra_defs.items():
+                comp_schemas.setdefault(name, def_schema)
+        schema["components"]["schemas"] = dict(sorted(comp_schemas.items()))
+        self.openapi_schema = schema
+        return self.openapi_schema
 
 
 def create_app(
@@ -239,26 +292,265 @@ def create_app(
                         runtime.build_envelope(scenario_id, "ALERT_UPDATED")
                     )
 
+    async def _run_restock_worker(scenario_id: ScenarioId, sku_id: str) -> None:
+        key = (scenario_id, sku_id)
+        product = runtime.products_by_sku.get(sku_id)
+        if product is None:
+            return
+        walk_seconds = max(1.6, min(3.0, product.aisle_distance_m * 0.11))
+        camera_id = runtime.bay_to_camera.get(product.bay_id, "CAM-PASILLO-01")
+        try:
+            await asyncio.sleep(walk_seconds)
+            assign_entry = runtime.repo.get_assignments(scenario_id).get(sku_id)
+            if assign_entry is None or assign_entry[0] == "IDLE":
+                return
+            await runtime.repo.set_assignment_status(scenario_id, sku_id, "RESTOCKING")
+            await runtime.recompute_engine(scenario_id)
+            await runtime.ws_hub.broadcast(
+                runtime.build_envelope(scenario_id, "INVENTORY_UPDATED")
+            )
+
+            while True:
+                await asyncio.sleep(0.55)
+                current_assign = runtime.repo.get_assignments(scenario_id).get(sku_id)
+                if current_assign is None or current_assign[0] == "IDLE":
+                    break
+                current_state = runtime.repo.get_inventory_map(scenario_id).get(sku_id)
+                if (
+                    current_state is None
+                    or current_state.observed_shelf_stock >= product.shelf_capacity
+                ):
+                    await runtime.repo.set_assignment_status(scenario_id, sku_id, "IDLE")
+                    await runtime.recompute_engine(scenario_id)
+                    await runtime.ws_hub.broadcast(
+                        runtime.build_envelope(scenario_id, "INVENTORY_UPDATED")
+                    )
+                    break
+
+                missing = product.shelf_capacity - current_state.observed_shelf_stock
+                step_qty = min(2, missing)
+                event = StoreEventPayload(
+                    event_id=f"cam-replenish-{uuid4()}",
+                    scenario_id=scenario_id,
+                    sku_id=sku_id,
+                    event_type="SHELF_REPLENISH",
+                    quantity=step_qty,
+                    confidence=0.97,
+                    camera_id=camera_id,
+                    timestamp_ms=_now_ms(),
+                )
+                await runtime.repo.apply_event(event)
+                await runtime.recompute_engine(scenario_id)
+                await runtime.ws_hub.broadcast(
+                    runtime.build_envelope(
+                        scenario_id,
+                        "INVENTORY_UPDATED",
+                        ack_event_id=event.event_id,
+                    )
+                )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if runtime.restock_workers.get(key) is asyncio.current_task():
+                runtime.restock_workers.pop(key, None)
+
+    async def _shopper_simulation_loop() -> None:
+        rng = random.Random(2026)
+        while True:
+            await asyncio.sleep(2.4)
+            if (
+                not runtime.shopper_sim_enabled
+                or not runtime.repo.get_settings("sim_lider").shopper_sim_enabled
+            ):
+                continue
+            scenario_id: ScenarioId = "sim_lider"
+            inventory_map = runtime.repo.get_inventory_map(scenario_id)
+            assignments = runtime.repo.get_assignments(scenario_id)
+            roll = rng.random()
+
+            if roll < 0.72:
+                candidates: list[tuple[ProductSpec, SkuInventoryState]] = []
+                for product in runtime.catalog.products:
+                    state = inventory_map.get(product.sku_id)
+                    if state is not None and state.observed_shelf_stock > 0:
+                        candidates.append((product, state))
+                if not candidates:
+                    continue
+                weights = [
+                    max(0.5, prod.hourly_velocity)
+                    * (0.35 if prod.sku_id in assignments else 1.0)
+                    for prod, _ in candidates
+                ]
+                chosen_prod, chosen_state = rng.choices(candidates, weights=weights, k=1)[0]
+                qty = min(chosen_state.observed_shelf_stock, 2 if rng.random() < 0.25 else 1)
+                camera_id = runtime.bay_to_camera.get(chosen_prod.bay_id, "CAM-PASILLO-01")
+                event = StoreEventPayload(
+                    event_id=f"sim-shopper-{uuid4()}",
+                    scenario_id=scenario_id,
+                    sku_id=chosen_prod.sku_id,
+                    event_type="SHELF_REMOVAL",
+                    quantity=qty,
+                    confidence=0.95,
+                    camera_id=camera_id,
+                    timestamp_ms=_now_ms(),
+                )
+            elif roll < 0.92:
+                cart_candidates = [
+                    (runtime.products_by_sku[sku], st)
+                    for sku, st in inventory_map.items()
+                    if st.pending_removals > 0
+                    and st.accounting_stock >= 1
+                    and sku in runtime.products_by_sku
+                ]
+                if not cart_candidates:
+                    continue
+                chosen_prod, chosen_state = rng.choice(cart_candidates)
+                qty = min(chosen_state.pending_removals, chosen_state.accounting_stock, 2)
+                event = StoreEventPayload(
+                    event_id=f"sim-pos-{uuid4()}",
+                    scenario_id=scenario_id,
+                    sku_id=chosen_prod.sku_id,
+                    event_type="POS_SALE",
+                    quantity=qty,
+                    confidence=1.0,
+                    timestamp_ms=_now_ms(),
+                )
+            else:
+                return_candidates = [
+                    (runtime.products_by_sku[sku], st)
+                    for sku, st in inventory_map.items()
+                    if st.pending_removals > 0
+                    and sku in runtime.products_by_sku
+                    and st.observed_shelf_stock < runtime.products_by_sku[sku].shelf_capacity
+                ]
+                if not return_candidates:
+                    continue
+                chosen_prod, _ = rng.choice(return_candidates)
+                camera_id = runtime.bay_to_camera.get(chosen_prod.bay_id, "CAM-PASILLO-01")
+                event = StoreEventPayload(
+                    event_id=f"sim-return-{uuid4()}",
+                    scenario_id=scenario_id,
+                    sku_id=chosen_prod.sku_id,
+                    event_type="SHELF_RETURN",
+                    quantity=1,
+                    confidence=0.93,
+                    camera_id=camera_id,
+                    timestamp_ms=_now_ms(),
+                )
+
+            with contextlib.suppress(GoodStockDomainError):
+                await runtime.repo.apply_event(event)
+                await runtime.recompute_engine(scenario_id)
+                await runtime.ws_hub.broadcast(
+                    runtime.build_envelope(
+                        scenario_id,
+                        "INVENTORY_UPDATED",
+                        ack_event_id=event.event_id,
+                    )
+                )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await runtime.repo.initialize()
         for scenario_id in SCENARIO_IDS:
             await runtime.recompute_engine(scenario_id)
         sweeper_task = asyncio.create_task(_reconciliation_sweeper())
+        shopper_task = (
+            asyncio.create_task(_shopper_simulation_loop())
+            if runtime.shopper_sim_enabled
+            else None
+        )
         try:
             yield
         finally:
             sweeper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sweeper_task
+            if shopper_task is not None:
+                shopper_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await shopper_task
+            for worker in list(runtime.restock_workers.values()):
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
             await runtime.repo.close()
 
-    app = FastAPI(
+    openapi_tags: list[dict[str, str]] = [
+        {"name": "system", "description": "health_and_scene_geometry"},
+        {"name": "inventory", "description": "catalog_stock_and_metrics_queries"},
+        {"name": "orders", "description": "checkout_reservation_and_substitute_rescue"},
+        {"name": "restock", "description": "task_priority_queue_and_worker_dispatch"},
+        {"name": "alerts", "description": "reconciliation_alerts_and_resolution"},
+        {"name": "scenarios", "description": "scenario_reset_and_synthetic_rush"},
+        {"name": "settings", "description": "scenario_thresholds_and_sim_controls"},
+        {"name": "session", "description": "operator_session_and_role_context"},
+    ]
+
+    app = _GoodStockFastAPI(
         title="GoodStock API",
         version="1.0.0",
+        summary="operational_inventory_and_causal_restock_api",
+        description=(
+            "protocol=REST/JSON; ws_endpoint=/ws/{scenario_id}; "
+            "ws_encoding=msgpack; extra_fields=forbid"
+        ),
+        servers=[{"url": "/", "description": "active_origin"}],
+        openapi_tags=openapi_tags,
         lifespan=lifespan,
     )
     app.state.runtime = runtime
+
+    scenario_404_resp: dict[int | str, dict[str, Any]] = {
+        404: {"model": ApiErrorResponse, "description": "error_code:SCENARIO_NOT_FOUND"},
+    }
+    sku_or_scenario_404_resp: dict[int | str, dict[str, Any]] = {
+        404: {
+            "model": ApiErrorResponse,
+            "description": "error_code:SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
+        },
+    }
+    event_ingest_err_resps: dict[int | str, dict[str, Any]] = {
+        404: {
+            "model": ApiErrorResponse,
+            "description": "error_code:SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
+        },
+        422: {
+            "model": ApiErrorResponse,
+            "description": "error_code:INVALID_STATE_TRANSITION|VALIDATION_ERROR",
+        },
+    }
+    alert_review_err_resps: dict[int | str, dict[str, Any]] = {
+        404: {
+            "model": ApiErrorResponse,
+            "description": "error_code:ALERT_NOT_FOUND|SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
+        },
+        409: {
+            "model": ApiErrorResponse,
+            "description": "error_code:ALERT_ALREADY_RESOLVED",
+        },
+        422: {
+            "model": ApiErrorResponse,
+            "description": "error_code:INVALID_STATE_TRANSITION|VALIDATION_ERROR",
+        },
+    }
+
+    ScenarioQuery = Annotated[
+        ScenarioId,
+        Query(description="enum:ScenarioId; target_store_scenario"),
+    ]
+    ScenarioPath = Annotated[
+        ScenarioId,
+        ApiPath(description="enum:ScenarioId; target_store_scenario"),
+    ]
+    SkuPath = Annotated[
+        str,
+        ApiPath(min_length=1, description="ref:ProductSpec.sku_id"),
+    ]
+    AlertPath = Annotated[
+        str,
+        ApiPath(min_length=1, description="ref:ReconciliationAlert.alert_id"),
+    ]
 
     app.add_middleware(
         CORSMiddleware,
@@ -283,7 +575,14 @@ def create_app(
             content=error_body.model_dump(mode="python"),
         )
 
-    @app.get("/api/health", response_model=HealthResponse)
+    @app.get(
+        "/api/health",
+        response_model=HealthResponse,
+        tags=["system"],
+        operation_id="get_health",
+        summary="get_service_health",
+        description="read_only; returns active scenarios and server uptime_ms",
+    )
     async def get_health() -> HealthResponse:
         return HealthResponse(
             status="ok",
@@ -291,36 +590,92 @@ def create_app(
             uptime_ms=max(0, _now_ms() - runtime.started_at_ms),
         )
 
-    @app.get("/api/products", response_model=list[ProductSpec])
-    async def get_products(scenario_id: ScenarioId = "sim_lider") -> list[ProductSpec]:
+    @app.get(
+        "/api/products",
+        response_model=list[ProductSpec],
+        tags=["inventory"],
+        operation_id="list_products",
+        summary="list_catalog_products",
+        description="read_only; returns static ProductSpec catalog entries",
+    )
+    async def get_products(scenario_id: ScenarioQuery = "sim_lider") -> list[ProductSpec]:
         _ = scenario_id
         return runtime.repo.get_products()
 
-    @app.get("/api/inventory", response_model=list[SkuInventoryState])
+    @app.get(
+        "/api/inventory",
+        response_model=list[SkuInventoryState],
+        tags=["inventory"],
+        operation_id="list_inventory",
+        summary="list_sku_inventory_states",
+        description="read_only; returns SkuInventoryState list for scenario_id",
+        responses=scenario_404_resp,
+    )
     async def get_inventory(
-        scenario_id: ScenarioId = "sim_lider",
+        scenario_id: ScenarioQuery = "sim_lider",
     ) -> list[SkuInventoryState]:
         return runtime.repo.get_inventory(scenario_id)
 
-    @app.get("/api/tasks", response_model=list[RestockTask])
-    async def get_tasks(scenario_id: ScenarioId = "sim_lider") -> list[RestockTask]:
+    @app.get(
+        "/api/tasks",
+        response_model=list[RestockTask],
+        tags=["restock"],
+        operation_id="list_restock_tasks",
+        summary="list_ranked_restock_tasks",
+        description="read_only; returns Sinkhorn/Bellman ranked tasks (full shelves ranked last)",
+    )
+    async def get_tasks(scenario_id: ScenarioQuery = "sim_lider") -> list[RestockTask]:
         return list(runtime.tasks_cache.get(scenario_id, []))
 
-    @app.get("/api/alerts", response_model=list[ReconciliationAlert])
+    @app.get(
+        "/api/alerts",
+        response_model=list[ReconciliationAlert],
+        tags=["alerts"],
+        operation_id="list_reconciliation_alerts",
+        summary="list_reconciliation_alerts",
+        description="read_only; returns reconciliation alerts ordered newest first",
+        responses=scenario_404_resp,
+    )
     async def get_alerts(
-        scenario_id: ScenarioId = "sim_lider",
+        scenario_id: ScenarioQuery = "sim_lider",
     ) -> list[ReconciliationAlert]:
         return runtime.repo.get_alerts(scenario_id)
 
-    @app.get("/api/metrics", response_model=ABMetrics)
-    async def get_metrics(scenario_id: ScenarioId = "sim_lider") -> ABMetrics:
+    @app.get(
+        "/api/metrics",
+        response_model=ABMetrics,
+        tags=["inventory"],
+        operation_id="get_ab_metrics",
+        summary="get_scenario_ab_metrics",
+        description="read_only; returns ERP vs GoodStock aggregate KPI counters",
+        responses=scenario_404_resp,
+    )
+    async def get_metrics(scenario_id: ScenarioQuery = "sim_lider") -> ABMetrics:
         return runtime.repo.get_metrics(scenario_id)
 
-    @app.get("/api/scene/anchors", response_model=StoreAnchorsContract)
+    @app.get(
+        "/api/scene/anchors",
+        response_model=StoreAnchorsContract,
+        tags=["system"],
+        operation_id="get_scene_anchors",
+        summary="get_3d_scene_anchors",
+        description="read_only; returns backroom_origin, camera anchors, bays, and waypoints",
+    )
     async def get_scene_anchors() -> StoreAnchorsContract:
         return runtime.anchors
 
-    @app.post("/api/events", response_model=EventIngestResponse)
+    @app.post(
+        "/api/events",
+        response_model=EventIngestResponse,
+        tags=["inventory"],
+        operation_id="ingest_store_event",
+        summary="ingest_store_inventory_event",
+        description=(
+            "mutates:sqlite+ram; idempotent_on=event_id; "
+            "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
+        ),
+        responses=event_ingest_err_resps,
+    )
     async def ingest_event(payload: StoreEventPayload) -> EventIngestResponse:
         response = await runtime.repo.apply_event(payload)
         if not response.deduplicated:
@@ -334,10 +689,24 @@ def create_app(
             )
         return response
 
-    @app.post("/api/orders/checkout", response_model=CheckoutResponse)
+    @app.post(
+        "/api/orders/checkout",
+        response_model=CheckoutResponse,
+        tags=["orders"],
+        operation_id="checkout_order",
+        summary="reserve_cart_or_offer_substitute",
+        description=(
+            "mutates:reservations+metrics; idempotency_header=Idempotency-Key; "
+            "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
+        ),
+        responses=event_ingest_err_resps,
+    )
     async def checkout_order(
         payload: CheckoutRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: Annotated[
+            str | None,
+            Header(alias="Idempotency-Key", description="idempotency:optional_client_order_key"),
+        ] = None,
     ) -> CheckoutResponse:
         cleaned_key = idempotency_key.strip() if idempotency_key else ""
         order_id = cleaned_key if cleaned_key else str(uuid4())
@@ -403,7 +772,18 @@ def create_app(
             inventory_seq=runtime.repo.get_seq(payload.scenario_id),
         )
 
-    @app.post("/api/orders/substitute", response_model=AcceptSubstituteResponse)
+    @app.post(
+        "/api/orders/substitute",
+        response_model=AcceptSubstituteResponse,
+        tags=["orders"],
+        operation_id="accept_order_substitute",
+        summary="accept_checkout_rescue_substitute",
+        description=(
+            "mutates:reservations+rescued_metrics; idempotent_on=order_id+substitute_sku_id; "
+            "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
+        ),
+        responses=event_ingest_err_resps,
+    )
     async def accept_substitute(
         payload: AcceptSubstituteRequest,
     ) -> AcceptSubstituteResponse:
@@ -414,9 +794,20 @@ def create_app(
         )
         return response
 
-    @app.post("/api/alerts/{alert_id}/review", response_model=ReconciliationAlert)
+    @app.post(
+        "/api/alerts/{alert_id}/review",
+        response_model=ReconciliationAlert,
+        tags=["alerts"],
+        operation_id="review_reconciliation_alert",
+        summary="resolve_reconciliation_alert",
+        description=(
+            "mutates:alert_status+inventory_state; "
+            "side_effects=recompute_engine+ws_broadcast(ALERT_UPDATED)"
+        ),
+        responses=alert_review_err_resps,
+    )
     async def review_alert(
-        alert_id: str,
+        alert_id: AlertPath,
         payload: AlertReviewRequest,
     ) -> ReconciliationAlert:
         alert, _state, _seq = await runtime.repo.review_alert(alert_id, payload)
@@ -426,45 +817,85 @@ def create_app(
         )
         return alert
 
-    @app.post("/api/tasks/{sku_id}/restock", response_model=EventIngestResponse)
-    async def complete_restock(
-        sku_id: str,
-        payload: RestockCompleteRequest,
-    ) -> EventIngestResponse:
-        product = runtime.products_by_sku.get(sku_id)
-        if product is None:
-            raise SkuNotFoundError(sku_id)
-        inventory_map = runtime.repo.get_inventory_map(payload.scenario_id)
-        current = inventory_map.get(sku_id)
-        if current is None:
-            raise SkuNotFoundError(sku_id)
-        if payload.quantity is not None and payload.quantity >= 1:
-            replenish_qty = payload.quantity
-        else:
-            replenish_qty = max(1, product.shelf_capacity - current.observed_shelf_stock)
-
-        event = StoreEventPayload(
-            event_id=f"restock-{uuid4()}",
-            scenario_id=payload.scenario_id,
-            sku_id=sku_id,
-            event_type="RESTOCK_COMPLETED",
-            quantity=replenish_qty,
-            confidence=1.0,
-            timestamp_ms=_now_ms(),
-        )
-        response = await runtime.repo.apply_event(event)
+    @app.post(
+        "/api/tasks/{sku_id}/dispatch",
+        response_model=RestockDispatchResponse,
+        tags=["restock"],
+        operation_id="dispatch_restock_task",
+        summary="dispatch_restock_employee",
+        description=(
+            "mutates:restock_assignments(IDLE->DISPATCHED); "
+            "side_effects=ws_broadcast(INVENTORY_UPDATED)+async_restock_worker(sim_lider)"
+        ),
+        responses=sku_or_scenario_404_resp,
+    )
+    async def dispatch_restock(
+        sku_id: SkuPath,
+        payload: RestockDispatchRequest,
+    ) -> RestockDispatchResponse:
+        response = await runtime.repo.dispatch_restock(payload.scenario_id, sku_id)
         await runtime.recompute_engine(payload.scenario_id)
         await runtime.ws_hub.broadcast(
-            runtime.build_envelope(
-                payload.scenario_id,
-                "INVENTORY_UPDATED",
-                ack_event_id=event.event_id,
-            )
+            runtime.build_envelope(payload.scenario_id, "INVENTORY_UPDATED")
+        )
+        if payload.scenario_id == "sim_lider" and runtime.shopper_sim_enabled:
+            key = (payload.scenario_id, sku_id)
+            existing_worker = runtime.restock_workers.get(key)
+            if existing_worker is None or existing_worker.done():
+                runtime.restock_workers[key] = asyncio.create_task(
+                    _run_restock_worker(payload.scenario_id, sku_id)
+                )
+        return response
+
+    @app.post(
+        "/api/tasks/{sku_id}/cancel-dispatch",
+        response_model=RestockDispatchResponse,
+        tags=["restock"],
+        operation_id="cancel_restock_dispatch",
+        summary="cancel_restock_dispatch",
+        description=(
+            "mutates:restock_assignments(->IDLE)+cancels_active_worker; "
+            "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
+        ),
+        responses=sku_or_scenario_404_resp,
+    )
+    async def cancel_restock_dispatch(
+        sku_id: SkuPath,
+        payload: RestockDispatchRequest,
+    ) -> RestockDispatchResponse:
+        key = (payload.scenario_id, sku_id)
+        existing_worker = runtime.restock_workers.pop(key, None)
+        if existing_worker is not None and not existing_worker.done():
+            existing_worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await existing_worker
+        response = await runtime.repo.cancel_restock_dispatch(payload.scenario_id, sku_id)
+        await runtime.recompute_engine(payload.scenario_id)
+        await runtime.ws_hub.broadcast(
+            runtime.build_envelope(payload.scenario_id, "INVENTORY_UPDATED")
         )
         return response
 
-    @app.post("/api/scenarios/{scenario_id}/reset", response_model=ScenarioResetResponse)
-    async def reset_scenario(scenario_id: ScenarioId) -> ScenarioResetResponse:
+    @app.post(
+        "/api/scenarios/{scenario_id}/reset",
+        response_model=ScenarioResetResponse,
+        tags=["scenarios"],
+        operation_id="reset_scenario",
+        summary="reset_scenario_state",
+        description=(
+            "mutates:truncates_scenario_tables+reseeds_catalog; "
+            "side_effects=cancels_workers+recompute_engine+ws_broadcast(SCENARIO_RESET)"
+        ),
+        responses=scenario_404_resp,
+    )
+    async def reset_scenario(scenario_id: ScenarioPath) -> ScenarioResetResponse:
+        for key in list(runtime.restock_workers.keys()):
+            if key[0] == scenario_id:
+                worker = runtime.restock_workers.pop(key, None)
+                if worker is not None and not worker.done():
+                    worker.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await worker
         response = await runtime.repo.reset_scenario(scenario_id)
         runtime.particle_filter.reset(scenario_id)
         await runtime.recompute_engine(scenario_id)
@@ -476,8 +907,16 @@ def create_app(
     @app.post(
         "/api/scenarios/{scenario_id}/simulate-rush",
         response_model=RushSimulationResponse,
+        tags=["scenarios"],
+        operation_id="simulate_rush_scenario",
+        summary="simulate_rush_hour_burst",
+        description=(
+            "mutates:ingests_synthetic_shelf_removals; "
+            "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
+        ),
+        responses=scenario_404_resp,
     )
-    async def simulate_rush(scenario_id: ScenarioId) -> RushSimulationResponse:
+    async def simulate_rush(scenario_id: ScenarioPath) -> RushSimulationResponse:
         now_ms = _now_ms()
         rush_token = uuid4().hex[:10]
         inventory_map = runtime.repo.get_inventory_map(scenario_id)
@@ -561,6 +1000,66 @@ def create_app(
             seq=runtime.repo.get_seq(scenario_id),
             top_task_sku_id=top_task_sku_id,
         )
+
+    @app.get(
+        "/api/metrics/history",
+        response_model=list[MetricsHistoryPoint],
+        tags=["inventory"],
+        operation_id="list_metrics_history",
+        summary="list_metrics_timeseries",
+        description="read_only; returns up to 60 recent KPI and CBaR snapshots",
+        responses=scenario_404_resp,
+    )
+    async def get_metrics_history(
+        scenario_id: ScenarioQuery = "sim_lider",
+    ) -> list[MetricsHistoryPoint]:
+        return runtime.repo.get_metrics_history(scenario_id)
+
+    @app.get(
+        "/api/settings",
+        response_model=StoreSettings,
+        tags=["settings"],
+        operation_id="get_store_settings",
+        summary="get_scenario_settings",
+        description="read_only; returns active reconciliation thresholds and sim flag",
+        responses=scenario_404_resp,
+    )
+    async def get_store_settings(scenario_id: ScenarioQuery = "sim_lider") -> StoreSettings:
+        return runtime.repo.get_settings(scenario_id)
+
+    @app.put(
+        "/api/settings",
+        response_model=StoreSettings,
+        tags=["settings"],
+        operation_id="update_store_settings",
+        summary="update_scenario_settings",
+        description="mutates:sqlite+ram; persists reconciliation thresholds and sim flag",
+        responses=scenario_404_resp,
+    )
+    async def put_store_settings(payload: UpdateStoreSettingsRequest) -> StoreSettings:
+        return await runtime.repo.update_settings(payload)
+
+    @app.get(
+        "/api/session",
+        response_model=OperatorSession,
+        tags=["session"],
+        operation_id="get_operator_session",
+        summary="get_operator_session",
+        description="read_only; returns persisted active operator name, role, and branch",
+    )
+    async def get_operator_session() -> OperatorSession:
+        return runtime.repo.get_session()
+
+    @app.put(
+        "/api/session",
+        response_model=OperatorSession,
+        tags=["session"],
+        operation_id="update_operator_session",
+        summary="update_operator_session",
+        description="mutates:sqlite+ram; updates operator name, role, branch, and active flag",
+    )
+    async def put_operator_session(payload: UpdateSessionRequest) -> OperatorSession:
+        return await runtime.repo.update_session(payload)
 
     @app.websocket("/ws/{scenario_id}")
     async def websocket_endpoint(websocket: WebSocket, scenario_id: ScenarioId) -> None:
@@ -648,6 +1147,15 @@ def create_app(
 
         @app.get("/operaciones", include_in_schema=False)
         async def serve_spa_operaciones() -> Response:
+            return FileResponse(index_file)
+
+        @app.get("/panel", include_in_schema=False)
+        async def serve_spa_panel_root() -> Response:
+            return FileResponse(index_file)
+
+        @app.get("/panel/{subpath:path}", include_in_schema=False)
+        async def serve_spa_panel_subpath(subpath: str) -> Response:
+            _ = subpath
             return FileResponse(index_file)
 
         @app.get("/tienda", include_in_schema=False)

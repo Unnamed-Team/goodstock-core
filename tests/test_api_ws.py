@@ -53,6 +53,25 @@ def test_read_endpoints_health_products_inventory_anchors(
         assert health.status == "ok"
         assert "sim_lider" in health.scenarios
         assert "live_camera" in health.scenarios
+        assert health.live_camera_connected is False
+
+        live_event_resp = client.post(
+            "/api/events",
+            json={
+                "event_id": f"cam-hb-{uuid4().hex[:8]}",
+                "scenario_id": "live_camera",
+                "sku_id": "SKU-PAN-COMPLETO",
+                "event_type": "SHELF_REMOVAL",
+                "quantity": 1,
+                "confidence": 0.95,
+                "camera_id": "CAM-1",
+                "reservation_id": None,
+                "timestamp_ms": int(time.time() * 1000),
+            },
+        )
+        assert live_event_resp.status_code == 200
+        health_after_cam = HealthResponse.model_validate(client.get("/api/health").json())
+        assert health_after_cam.live_camera_connected is True
 
         products_resp = client.get("/api/products")
         assert products_resp.status_code == 200

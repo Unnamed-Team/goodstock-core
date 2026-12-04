@@ -28,6 +28,10 @@ class HealthResponse(BaseModel):
     status: Literal["ok"] = Field(default="ok", description="const:ok")
     scenarios: list[ScenarioId] = Field(description="enum_list:active_scenario_ids")
     uptime_ms: int = Field(ge=0, description="unit:ms; monotonic_since_startup")
+    live_camera_connected: bool = Field(
+        default=False,
+        description="bool:true_when_live_camera_telemetry_is_active",
+    )
 
 
 class PendingAlertSpec(BaseModel):

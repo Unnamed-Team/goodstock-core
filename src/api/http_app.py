@@ -182,6 +182,23 @@ class GoodStockRuntime:
             os.environ.get("GOODSTOCK_ENABLE_SHOPPER_SIM", "1") != "0"
             and "PYTEST_CURRENT_TEST" not in os.environ
         )
+        raw_ttl = os.environ.get("GOODSTOCK_LIVE_CAMERA_TTL_MS", "60000")
+        try:
+            parsed_ttl = int(raw_ttl)
+        except ValueError:
+            parsed_ttl = 60_000
+        self.live_camera_ttl_ms: int = max(1_000, parsed_ttl)
+        self.last_live_camera_signal_ms: int | None = None
+
+    def mark_live_camera_signal(self) -> None:
+        self.last_live_camera_signal_ms = _now_ms()
+
+    def is_live_camera_connected(self) -> bool:
+        if os.environ.get("GOODSTOCK_FORCE_LIVE_CAMERA") == "1":
+            return True
+        if self.last_live_camera_signal_ms is None:
+            return False
+        return (_now_ms() - self.last_live_camera_signal_ms) <= self.live_camera_ttl_ms
 
     @staticmethod
     def _initial_sim_carts() -> list[ActiveShopperCart]:
@@ -822,6 +839,7 @@ def create_app(
             status="ok",
             scenarios=list(SCENARIO_IDS),
             uptime_ms=max(0, _now_ms() - runtime.started_at_ms),
+            live_camera_connected=runtime.is_live_camera_connected(),
         )
 
     @app.get(
@@ -968,6 +986,8 @@ def create_app(
         responses=event_ingest_err_resps,
     )
     async def ingest_event(payload: StoreEventPayload) -> EventIngestResponse:
+        if payload.scenario_id == "live_camera":
+            runtime.mark_live_camera_signal()
         response = await runtime.repo.apply_event(payload)
         if not response.deduplicated:
             await runtime.recompute_engine(payload.scenario_id)
@@ -1392,11 +1412,15 @@ def create_app(
                         runtime.build_envelope(scenario_id, "STATE_SNAPSHOT"),
                     )
                 elif inbound.kind == "PING":
+                    if scenario_id == "live_camera":
+                        runtime.mark_live_camera_signal()
                     await runtime.ws_hub.send_envelope(
                         websocket,
                         runtime.build_envelope(scenario_id, "EVENT_ACK"),
                     )
                 elif inbound.kind == "INGEST_EVENT" and inbound.event is not None:
+                    if scenario_id == "live_camera":
+                        runtime.mark_live_camera_signal()
                     event = inbound.event
                     if event.scenario_id != scenario_id:
                         event = event.model_copy(update={"scenario_id": scenario_id})

@@ -92,7 +92,7 @@ class SqliteInventoryRepository:
             scenario_id=scenario_id,
             reconciliation_window_seconds=self._catalog.reconciliation_window_seconds,
             low_confidence_threshold=self._catalog.low_confidence_threshold,
-            shopper_sim_enabled=scenario_id == "sim_lider",
+            shopper_sim_enabled=False,
             updated_at_ms=0,
         )
 
@@ -561,7 +561,7 @@ class SqliteInventoryRepository:
                     "scenario_id TEXT PRIMARY KEY, "
                     "reconciliation_window_seconds INTEGER NOT NULL, "
                     "low_confidence_threshold REAL NOT NULL, "
-                    "shopper_sim_enabled INTEGER NOT NULL DEFAULT 1, "
+                    "shopper_sim_enabled INTEGER NOT NULL DEFAULT 0, "
                     "updated_at_ms INTEGER NOT NULL"
                     ")"
                 )
@@ -623,6 +623,7 @@ class SqliteInventoryRepository:
                         "INSERT OR IGNORE INTO ab_metrics (scenario_id) VALUES (?)",
                         (scenario_id,),
                     )
+                    default_settings = self._default_settings(scenario_id)
                     conn.execute(
                         "INSERT OR IGNORE INTO store_settings ("
                         "scenario_id, reconciliation_window_seconds, "
@@ -630,9 +631,9 @@ class SqliteInventoryRepository:
                         ") VALUES (?, ?, ?, ?, ?)",
                         (
                             scenario_id,
-                            self._catalog.reconciliation_window_seconds,
-                            self._catalog.low_confidence_threshold,
-                            1 if scenario_id == "sim_lider" else 0,
+                            default_settings.reconciliation_window_seconds,
+                            default_settings.low_confidence_threshold,
+                            int(default_settings.shopper_sim_enabled),
                             now_ms,
                         ),
                     )

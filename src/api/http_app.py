@@ -1,7 +1,10 @@
 import asyncio
 import contextlib
+import html
+import json
 import os
 import random
+import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -14,7 +17,13 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, W
 from fastapi import Path as ApiPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from pydantic.json_schema import models_json_schema
@@ -67,6 +76,140 @@ from src.gen.contracts import (
 from src.storage.sqlite_repo import SqliteInventoryRepository
 
 SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
+PUBLIC_ORIGIN_DEFAULT = "https://goodstock.up.railway.app"
+_PANEL_SUBTITLE_BY_SLUG: dict[str, str] = {
+    "reposiciones": "Reposiciones",
+    "alertas": "Alertas de Conciliación",
+    "inventario": "Inventario en Vivo",
+    "estadisticas": "Estadísticas",
+    "configuracion": "Configuración",
+    "sesion": "Sesión Operativa",
+}
+_STRIP_HEAD_TAGS_RE = re.compile(
+    r"<title>.*?</title>|"
+    r'<meta[^>]+name=["\'](?:description|robots|theme-color|twitter:[^"\']+)["\'][^>]*>|'
+    r'<meta[^>]+property=["\']og:[^"\']+["\'][^>]*>|'
+    r'<link[^>]+rel=["\']canonical["\'][^>]*>|'
+    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>.*?</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _resolve_public_origin(request: Request) -> str:
+    env_origin = os.environ.get("GOODSTOCK_PUBLIC_URL")
+    if env_origin:
+        return env_origin.rstrip("/")
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    return PUBLIC_ORIGIN_DEFAULT
+
+
+def _render_seo_html(template_html: str, route_path: str, request: Request) -> str:
+    origin = _resolve_public_origin(request)
+    normalized = route_path if route_path.startswith("/") else f"/{route_path}"
+    if normalized == "/tienda/carrito":
+        title = "Cuadra · Carrito de Compras"
+        description = "Resumen y pago seguro de tu pedido de comestibles en Cuadra."
+        image_url = f"{origin}/og/og-cuadra.webp"
+        theme_color = "#FF4D00"
+        robots = "noindex, nofollow"
+        canonical_url = f"{origin}/tienda/carrito"
+        site_name = "Cuadra"
+        schema_ld: dict[str, object] | None = None
+    elif normalized == "/tienda" or normalized.startswith("/tienda/"):
+        title = "Cuadra · Supermercado Online con Stock en Tiempo Real"
+        description = (
+            "Comestibles frescos con disponibilidad omnicanal verificada al instante "
+            "y despacho hoy en Cuadra."
+        )
+        image_url = f"{origin}/og/og-cuadra.webp"
+        theme_color = "#FF4D00"
+        robots = "index, follow"
+        canonical_url = f"{origin}/tienda"
+        site_name = "Cuadra"
+        schema_ld = {
+            "@context": "https://schema.org",
+            "@type": "GroceryStore",
+            "name": "Cuadra",
+            "url": f"{origin}/tienda",
+            "image": image_url,
+            "priceRange": "CLP",
+            "description": description,
+        }
+    elif normalized.startswith("/panel") or normalized == "/operaciones":
+        slug = normalized.removeprefix("/panel/").split("/", 1)[0]
+        section_label = _PANEL_SUBTITLE_BY_SLUG.get(slug, "Panel Operativo")
+        title = f"GoodStock · {section_label}"
+        description = (
+            "Plataforma operativa de inventario en tiempo real: priorización de reposiciones, "
+            "conciliación visión-POS y detección de stock cautivo."
+        )
+        image_url = f"{origin}/og/og-goodstock.webp"
+        theme_color = "#22C55E"
+        robots = "noindex, nofollow"
+        canonical_url = f"{origin}{normalized}"
+        site_name = "GoodStock"
+        schema_ld = None
+    else:
+        title = "GoodStock · Inteligencia de Inventario y Reposición en Tiempo Real"
+        description = (
+            "Plataforma operativa de inventario en tiempo real: priorización de reposiciones, "
+            "conciliación visión-POS, detección de stock cautivo y gemelo digital 3D."
+        )
+        image_url = f"{origin}/og/og-goodstock.webp"
+        theme_color = "#22C55E"
+        robots = "index, follow"
+        canonical_url = f"{origin}/"
+        site_name = "GoodStock"
+        schema_ld = {
+            "@context": "https://schema.org",
+            "@type": "SoftwareApplication",
+            "name": "GoodStock",
+            "applicationCategory": "BusinessApplication",
+            "operatingSystem": "Web",
+            "url": f"{origin}/",
+            "image": image_url,
+            "description": description,
+        }
+
+    esc_title = html.escape(title, quote=True)
+    esc_desc = html.escape(description, quote=True)
+    esc_image = html.escape(image_url, quote=True)
+    esc_canonical = html.escape(canonical_url, quote=True)
+    esc_site = html.escape(site_name, quote=True)
+    ld_block = (
+        f'<script type="application/ld+json">{json.dumps(schema_ld, ensure_ascii=False)}</script>'
+        if schema_ld is not None
+        else ""
+    )
+    meta_block = (
+        f"<title>{esc_title}</title>"
+        f'<meta name="description" content="{esc_desc}" />'
+        f'<meta name="robots" content="{robots}" />'
+        f'<meta name="theme-color" content="{theme_color}" />'
+        f'<link rel="canonical" href="{esc_canonical}" />'
+        f'<meta property="og:type" content="website" />'
+        f'<meta property="og:site_name" content="{esc_site}" />'
+        f'<meta property="og:locale" content="es_CL" />'
+        f'<meta property="og:title" content="{esc_title}" />'
+        f'<meta property="og:description" content="{esc_desc}" />'
+        f'<meta property="og:url" content="{esc_canonical}" />'
+        f'<meta property="og:image" content="{esc_image}" />'
+        f'<meta property="og:image:width" content="1200" />'
+        f'<meta property="og:image:height" content="630" />'
+        f'<meta property="og:image:alt" content="{esc_title}" />'
+        f'<meta name="twitter:card" content="summary_large_image" />'
+        f'<meta name="twitter:title" content="{esc_title}" />'
+        f'<meta name="twitter:description" content="{esc_desc}" />'
+        f'<meta name="twitter:image" content="{esc_image}" />'
+        f"{ld_block}"
+    )
+    cleaned = _STRIP_HEAD_TAGS_RE.sub("", template_html)
+    if "</head>" in cleaned:
+        return cleaned.replace("</head>", f"{meta_block}</head>", 1)
+    return f"{meta_block}{cleaned}"
 SIM_SHOPPER_COUNT = 3
 MAX_CART_UNITS = 6
 CHECKOUT_TARGET = Vec3(x=7.4, y=0.0, z=1.8)
@@ -1400,6 +1543,7 @@ def create_app(
     index_file = resolved_web_dist / "index.html"
     if resolved_web_dist.is_dir() and index_file.is_file():
         dist_root = resolved_web_dist.resolve()
+        template_html = index_file.read_text(encoding="utf-8")
         assets_dir = resolved_web_dist / "assets"
         if assets_dir.is_dir():
             app.mount(
@@ -1416,33 +1560,73 @@ def create_app(
             )
 
         @app.get("/", include_in_schema=False)
-        async def serve_spa_root() -> Response:
-            return FileResponse(index_file)
+        async def serve_spa_root(request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, "/", request))
 
         @app.get("/operaciones", include_in_schema=False)
-        async def serve_spa_operaciones() -> Response:
-            return FileResponse(index_file)
+        async def serve_spa_operaciones(request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, "/operaciones", request))
 
         @app.get("/panel", include_in_schema=False)
-        async def serve_spa_panel_root() -> Response:
-            return FileResponse(index_file)
+        async def serve_spa_panel_root(request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, "/panel", request))
 
         @app.get("/panel/{subpath:path}", include_in_schema=False)
-        async def serve_spa_panel_subpath(subpath: str) -> Response:
-            _ = subpath
-            return FileResponse(index_file)
+        async def serve_spa_panel_subpath(subpath: str, request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, f"/panel/{subpath}", request))
 
         @app.get("/tienda", include_in_schema=False)
-        async def serve_spa_tienda() -> Response:
-            return FileResponse(index_file)
+        async def serve_spa_tienda(request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, "/tienda", request))
 
         @app.get("/tienda/{subpath:path}", include_in_schema=False)
-        async def serve_spa_tienda_subpath(subpath: str) -> Response:
-            _ = subpath
-            return FileResponse(index_file)
+        async def serve_spa_tienda_subpath(subpath: str, request: Request) -> Response:
+            return HTMLResponse(_render_seo_html(template_html, f"/tienda/{subpath}", request))
+
+        @app.get("/robots.txt", include_in_schema=False)
+        async def serve_robots_txt(request: Request) -> Response:
+            robots_file = dist_root / "robots.txt"
+            if robots_file.is_file():
+                return FileResponse(robots_file, media_type="text/plain; charset=utf-8")
+            origin = _resolve_public_origin(request)
+            body = (
+                "User-agent: *\n"
+                "Allow: /\n"
+                "Allow: /tienda\n"
+                "Disallow: /panel/\n"
+                "Disallow: /tienda/carrito\n"
+                "Disallow: /api/\n"
+                "Disallow: /ws/\n"
+                f"Sitemap: {origin}/sitemap.xml\n"
+            )
+            return PlainTextResponse(body)
+
+        @app.get("/sitemap.xml", include_in_schema=False)
+        async def serve_sitemap_xml(request: Request) -> Response:
+            sitemap_file = dist_root / "sitemap.xml"
+            if sitemap_file.is_file():
+                return FileResponse(sitemap_file, media_type="application/xml; charset=utf-8")
+            origin = _resolve_public_origin(request)
+            body = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+                f"  <url><loc>{origin}/</loc><changefreq>daily</changefreq>"
+                "<priority>1.0</priority></url>\n"
+                f"  <url><loc>{origin}/tienda</loc><changefreq>hourly</changefreq>"
+                "<priority>0.9</priority></url>\n"
+                "</urlset>\n"
+            )
+            return Response(content=body, media_type="application/xml; charset=utf-8")
+
+        @app.get("/llms.txt", include_in_schema=False)
+        async def serve_llms_txt() -> Response:
+            llms_file = dist_root / "llms.txt"
+            if llms_file.is_file():
+                return FileResponse(llms_file, media_type="text/plain; charset=utf-8")
+            raise HTTPException(status_code=404, detail="Not Found")
 
         @app.get("/{full_path:path}", include_in_schema=False)
-        async def serve_spa_fallback(full_path: str) -> Response:
+        async def serve_spa_fallback(full_path: str, request: Request) -> Response:
             if (
                 full_path.startswith("api/")
                 or full_path == "api"
@@ -1453,6 +1637,6 @@ def create_app(
             candidate = (dist_root / full_path).resolve()
             if candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(index_file)
+            return HTMLResponse(_render_seo_html(template_html, f"/{full_path}", request))
 
     return app

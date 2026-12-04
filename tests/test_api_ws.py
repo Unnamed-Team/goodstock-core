@@ -655,3 +655,57 @@ def test_catalog_endpoint_and_product_image_persistence(
         assert next(
             p for p in restarted_catalog.products if p.sku_id == "SKU-PAN-COMPLETO"
         ).image_url == new_image_url
+
+
+def test_ssr_seo_head_and_robots_sitemap_llms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOODSTOCK_PUBLIC_URL", "https://goodstock.up.railway.app")
+    web_dist = tmp_path / "web_dist"
+    web_dist.mkdir()
+    (web_dist / "index.html").write_text(
+        "<!doctype html><html><head><title>Placeholder</title></head>"
+        "<body><div id='root'></div></body></html>",
+        encoding="utf-8",
+    )
+    (web_dist / "llms.txt").write_text("# GoodStock\n\n> Summary\n", encoding="utf-8")
+
+    app = create_app(
+        db_path=tmp_path / f"seo_{uuid4().hex[:8]}.db",
+        contracts_dir=CONTRACTS_DIR,
+        web_dist_dir=web_dist,
+    )
+    with TestClient(app) as client:
+        root_html = client.get("/").text
+        assert "GoodStock · Inteligencia de Inventario" in root_html
+        assert "og-goodstock.webp" in root_html
+        assert 'content="index, follow"' in root_html
+        assert '"@type": "SoftwareApplication"' in root_html
+
+        tienda_html = client.get("/tienda").text
+        assert "Cuadra · Supermercado Online" in tienda_html
+        assert "og-cuadra.webp" in tienda_html
+        assert 'content="#FF4D00"' in tienda_html
+        assert '"@type": "GroceryStore"' in tienda_html
+
+        panel_html = client.get("/panel/reposiciones").text
+        assert "GoodStock · Reposiciones" in panel_html
+        assert 'content="noindex, nofollow"' in panel_html
+
+        cart_html = client.get("/tienda/carrito").text
+        assert "Cuadra · Carrito de Compras" in cart_html
+        assert 'content="noindex, nofollow"' in cart_html
+
+        robots_resp = client.get("/robots.txt")
+        assert robots_resp.status_code == 200
+        assert "Sitemap: https://goodstock.up.railway.app/sitemap.xml" in robots_resp.text
+
+        sitemap_resp = client.get("/sitemap.xml")
+        assert sitemap_resp.status_code == 200
+        assert "<loc>https://goodstock.up.railway.app/</loc>" in sitemap_resp.text
+        assert "<loc>https://goodstock.up.railway.app/tienda</loc>" in sitemap_resp.text
+
+        llms_resp = client.get("/llms.txt")
+        assert llms_resp.status_code == 200
+        assert llms_resp.text.startswith("# GoodStock")

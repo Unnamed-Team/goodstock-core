@@ -522,3 +522,62 @@ def test_settings_metrics_history_and_session_roundtrip(
         assert upd_sess.status_code == 200
         assert upd_sess.json()["operator_name"] == "Camila Soto"
         assert upd_sess.json()["role"] == "RESTOCKER"
+
+
+def test_shelf_removal_and_return_idempotent_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _make_client(tmp_path, monkeypatch) as client:
+        before = client.get("/api/inventory", params={"scenario_id": "sim_lider"}).json()
+        target = next(item for item in before if item["observed_shelf_stock"] >= 2)
+        sku_id = target["sku_id"]
+        initial_shelf = target["observed_shelf_stock"]
+        initial_pending = target["pending_removals"]
+
+        rem = client.post(
+            "/api/events",
+            json={
+                "event_id": "evt-return-test-rem-1",
+                "scenario_id": "sim_lider",
+                "sku_id": sku_id,
+                "event_type": "SHELF_REMOVAL",
+                "quantity": 2,
+                "camera_id": "CAM-01",
+            },
+        )
+        assert rem.status_code == 200
+        assert rem.json()["state"]["observed_shelf_stock"] == initial_shelf - 2
+        assert rem.json()["state"]["pending_removals"] == initial_pending + 2
+
+        ret_1 = client.post(
+            "/api/events",
+            json={
+                "event_id": "evt-return-test-ret-1",
+                "scenario_id": "sim_lider",
+                "sku_id": sku_id,
+                "event_type": "SHELF_RETURN",
+                "quantity": 2,
+                "camera_id": "CAM-01",
+            },
+        )
+        assert ret_1.status_code == 200
+        assert ret_1.json()["deduplicated"] is False
+        assert ret_1.json()["state"]["observed_shelf_stock"] == initial_shelf
+        assert ret_1.json()["state"]["pending_removals"] == initial_pending
+
+        ret_dup = client.post(
+            "/api/events",
+            json={
+                "event_id": "evt-return-test-ret-1",
+                "scenario_id": "sim_lider",
+                "sku_id": sku_id,
+                "event_type": "SHELF_RETURN",
+                "quantity": 2,
+                "camera_id": "CAM-01",
+            },
+        )
+        assert ret_dup.status_code == 200
+        assert ret_dup.json()["deduplicated"] is True
+        assert ret_dup.json()["state"]["observed_shelf_stock"] == initial_shelf
+        assert ret_dup.json()["state"]["pending_removals"] == initial_pending

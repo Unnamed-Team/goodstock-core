@@ -136,6 +136,7 @@ class ParticleFilterEngine:
 
         sku_indices_list: list[int] = [0] * batch_size
         pending_list: list[float] = [0.0] * batch_size
+        misplaced_list: list[float] = [0.0] * batch_size
         observed_list: list[float] = [0.0] * batch_size
         reserved_list: list[float] = [0.0] * batch_size
         backroom_list: list[float] = [0.0] * batch_size
@@ -143,11 +144,13 @@ class ParticleFilterEngine:
         for idx, state in enumerate(states):
             sku_indices_list[idx] = sku_to_idx[state.sku_id]
             pending_list[idx] = float(state.pending_removals)
+            misplaced_list[idx] = float(state.misplaced_qty)
             observed_list[idx] = float(state.observed_shelf_stock)
             reserved_list[idx] = float(state.active_reservations)
             backroom_list[idx] = float(state.backroom_stock)
         sku_indices = np.array(sku_indices_list, dtype=np.intp)
         pending = np.array(pending_list, dtype=np.float64)
+        misplaced = np.array(misplaced_list, dtype=np.float64)
         observed_shelf = np.array(observed_list, dtype=np.float64)
         active_reservations = np.array(reserved_list, dtype=np.float64)
         backroom_stock = np.array(backroom_list, dtype=np.float64)
@@ -238,6 +241,7 @@ class ParticleFilterEngine:
             velocities=velocities,
             capacities=capacities,
             pending=pending,
+            misplaced=misplaced,
             observed_shelf=observed_shelf,
             active_reservations=active_reservations,
             backroom_stock=backroom_stock,
@@ -318,6 +322,7 @@ class ParticleFilterEngine:
         velocities: NDArray[np.float64],
         capacities: NDArray[np.float64],
         pending: NDArray[np.float64],
+        misplaced: NDArray[np.float64],
         observed_shelf: NDArray[np.float64],
         active_reservations: NDArray[np.float64],
         backroom_stock: NDArray[np.float64],
@@ -334,9 +339,12 @@ class ParticleFilterEngine:
         horizon_hours = horizon_minutes / 60.0
         lambda_h = velocities[:, None] * horizon_hours
         fill_ratio = (effective_free_shelf / capacities).clip(0.0, 1.0)[:, None]
-        retention_pressure = (0.50 + 0.15 * (1.0 - fill_ratio)) * pending[
-            :, None
-        ] + 0.35 * propagated
+        active_cart = np.maximum(0.0, pending - misplaced)
+        retention_pressure = (
+            (0.50 + 0.15 * (1.0 - fill_ratio)) * active_cart[:, None]
+            + (0.85 + 0.10 * (1.0 - fill_ratio)) * misplaced[:, None]
+            + 0.35 * propagated
+        )
         demand_mean = np.maximum(lambda_h + retention_pressure, 1e-6)
 
         dispersion = 0.20 + 0.10 * (1.0 - fill_ratio)

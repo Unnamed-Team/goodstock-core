@@ -36,12 +36,14 @@ from src.gen.contracts import (
     AlertReviewRequest,
     AssignmentStatus,
     CatalogContract,
+    MisplacedItem,
     ProductSpec,
     ReconciliationAlert,
     RestockDispatchResponse,
     ScenarioId,
     SkuInventoryState,
     StoreEventPayload,
+    Vec3,
 )
 
 SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
@@ -82,6 +84,10 @@ class SqliteInventoryRepository:
         self._assignments: dict[ScenarioId, dict[str, tuple[AssignmentStatus, int | None]]] = {
             "sim_lider": {},
             "live_camera": {},
+        }
+        self._misplaced_items: dict[ScenarioId, list[MisplacedItem]] = {
+            "sim_lider": [],
+            "live_camera": [],
         }
         self._settings: dict[ScenarioId, StoreSettings] = {
             scenario_id: self._default_settings(scenario_id) for scenario_id in SCENARIO_IDS
@@ -196,6 +202,8 @@ class SqliteInventoryRepository:
                 "accounting_stock": int(row["accounting_stock"]),
                 "observed_shelf_stock": int(row["observed_shelf_stock"]),
                 "pending_removals": int(row["pending_removals"]),
+                "active_cart_qty": int(row["active_cart_qty"]),
+                "misplaced_qty": int(row["misplaced_qty"]),
                 "backroom_stock": int(row["backroom_stock"]),
                 "active_reservations": int(row["active_reservations"]),
                 "available_online": int(row["available_online"]),
@@ -243,19 +251,44 @@ class SqliteInventoryRepository:
         )
 
     @staticmethod
+    def _row_to_misplaced_item(row: sqlite3.Row) -> MisplacedItem:
+        return MisplacedItem.model_validate(
+            {
+                "drop_id": str(row["drop_id"]),
+                "scenario_id": str(row["scenario_id"]),
+                "sku_id": str(row["sku_id"]),
+                "product_name": str(row["product_name"]),
+                "home_bay_id": str(row["home_bay_id"]),
+                "found_zone_id": str(row["found_zone_id"]),
+                "found_label": str(row["found_label"]),
+                "position": {
+                    "x": float(row["pos_x"]),
+                    "y": float(row["pos_y"]),
+                    "z": float(row["pos_z"]),
+                },
+                "quantity": int(row["quantity"]),
+                "status": str(row["status"]),
+                "created_at_ms": int(row["created_at_ms"]),
+            }
+        )
+
+    @staticmethod
     def _upsert_inventory_state(conn: sqlite3.Connection, state: SkuInventoryState) -> None:
         conn.execute(
             (
                 "INSERT INTO inventory_state ("
                 "scenario_id, sku_id, erp_stock, accounting_stock, observed_shelf_stock, "
-                "pending_removals, backroom_stock, active_reservations, available_online, "
-                "estimated_cart_stock, stockout_probability, updated_at_ms"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "pending_removals, active_cart_qty, misplaced_qty, backroom_stock, "
+                "active_reservations, available_online, estimated_cart_stock, "
+                "stockout_probability, updated_at_ms"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(scenario_id, sku_id) DO UPDATE SET "
                 "erp_stock = excluded.erp_stock, "
                 "accounting_stock = excluded.accounting_stock, "
                 "observed_shelf_stock = excluded.observed_shelf_stock, "
                 "pending_removals = excluded.pending_removals, "
+                "active_cart_qty = excluded.active_cart_qty, "
+                "misplaced_qty = excluded.misplaced_qty, "
                 "backroom_stock = excluded.backroom_stock, "
                 "active_reservations = excluded.active_reservations, "
                 "available_online = excluded.available_online, "
@@ -270,6 +303,8 @@ class SqliteInventoryRepository:
                 state.accounting_stock,
                 state.observed_shelf_stock,
                 state.pending_removals,
+                state.active_cart_qty,
+                state.misplaced_qty,
                 state.backroom_stock,
                 state.active_reservations,
                 state.available_online,
@@ -326,18 +361,42 @@ class SqliteInventoryRepository:
         scenario_id: ScenarioId,
         sku_id: str,
         quantity: int,
+        cart_id: str | None = None,
+        lot_state: str = "IN_CART",
     ) -> None:
         if quantity <= 0:
+            return
+        to_consume = quantity
+        if cart_id is not None:
+            cart_rows = conn.execute(
+                (
+                    "SELECT lot_id, remaining_qty FROM pending_removal_lots "
+                    "WHERE scenario_id = ? AND sku_id = ? AND cart_id = ? "
+                    "AND lot_state = ? AND remaining_qty > 0 "
+                    "ORDER BY created_at_ms ASC, lot_id ASC"
+                ),
+                (scenario_id, sku_id, cart_id, lot_state),
+            ).fetchall()
+            for row in cart_rows:
+                if to_consume <= 0:
+                    break
+                lot_remaining = int(row["remaining_qty"])
+                take = min(to_consume, lot_remaining)
+                conn.execute(
+                    "UPDATE pending_removal_lots SET remaining_qty = ? WHERE lot_id = ?",
+                    (lot_remaining - take, str(row["lot_id"])),
+                )
+                to_consume -= take
+        if to_consume <= 0:
             return
         rows = conn.execute(
             (
                 "SELECT lot_id, remaining_qty FROM pending_removal_lots "
-                "WHERE scenario_id = ? AND sku_id = ? AND remaining_qty > 0 "
+                "WHERE scenario_id = ? AND sku_id = ? AND lot_state = ? AND remaining_qty > 0 "
                 "ORDER BY created_at_ms ASC, lot_id ASC"
             ),
-            (scenario_id, sku_id),
+            (scenario_id, sku_id, lot_state),
         ).fetchall()
-        to_consume = quantity
         for row in rows:
             if to_consume <= 0:
                 break
@@ -348,6 +407,45 @@ class SqliteInventoryRepository:
                 (lot_remaining - take, str(row["lot_id"])),
             )
             to_consume -= take
+
+    @staticmethod
+    def _mark_pending_lots_misplaced(
+        conn: sqlite3.Connection,
+        scenario_id: ScenarioId,
+        sku_id: str,
+        quantity: int,
+        cart_id: str | None,
+        now_ms: int,
+        expires_at_ms: int,
+        drop_id: str,
+    ) -> None:
+        if quantity <= 0:
+            return
+        SqliteInventoryRepository._consume_pending_lots_fifo(
+            conn=conn,
+            scenario_id=scenario_id,
+            sku_id=sku_id,
+            quantity=quantity,
+            cart_id=cart_id,
+            lot_state="IN_CART",
+        )
+        conn.execute(
+            (
+                "INSERT INTO pending_removal_lots ("
+                "lot_id, scenario_id, sku_id, remaining_qty, confidence, "
+                "created_at_ms, expires_at_ms, alerted, cart_id, lot_state"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 'MISPLACED')"
+            ),
+            (
+                f"lot:misplaced:{drop_id}",
+                scenario_id,
+                sku_id,
+                quantity,
+                0.95,
+                now_ms,
+                expires_at_ms,
+            ),
+        )
 
     def _load_sku_state(
         self,
@@ -436,6 +534,18 @@ class SqliteInventoryRepository:
                     int(dispatched_raw) if dispatched_raw is not None else None,
                 )
             self._assignments[scenario_id] = loaded_assignments
+
+            misplaced_rows = conn.execute(
+                (
+                    "SELECT * FROM misplaced_items "
+                    "WHERE scenario_id = ? AND status != 'RECOVERED' "
+                    "ORDER BY created_at_ms ASC, drop_id ASC"
+                ),
+                (scenario_id,),
+            ).fetchall()
+            self._misplaced_items[scenario_id] = [
+                self._row_to_misplaced_item(row) for row in misplaced_rows
+            ]
 
             settings_row = conn.execute(
                 "SELECT * FROM store_settings WHERE scenario_id = ?",
@@ -529,6 +639,8 @@ class SqliteInventoryRepository:
             "accounting_stock INTEGER NOT NULL CHECK (accounting_stock >= 0), "
             "observed_shelf_stock INTEGER NOT NULL CHECK (observed_shelf_stock >= 0), "
             "pending_removals INTEGER NOT NULL CHECK (pending_removals >= 0), "
+            "active_cart_qty INTEGER NOT NULL DEFAULT 0 CHECK (active_cart_qty >= 0), "
+            "misplaced_qty INTEGER NOT NULL DEFAULT 0 CHECK (misplaced_qty >= 0), "
             "backroom_stock INTEGER NOT NULL DEFAULT 0 CHECK (backroom_stock >= 0), "
             "active_reservations INTEGER NOT NULL CHECK (active_reservations >= 0), "
             "available_online INTEGER NOT NULL CHECK (available_online >= 0), "
@@ -546,6 +658,16 @@ class SqliteInventoryRepository:
             conn.execute(
                 "ALTER TABLE inventory_state "
                 "ADD COLUMN backroom_stock INTEGER NOT NULL DEFAULT 0"
+            )
+        if "active_cart_qty" not in inv_columns:
+            conn.execute(
+                "ALTER TABLE inventory_state "
+                "ADD COLUMN active_cart_qty INTEGER NOT NULL DEFAULT 0"
+            )
+        if "misplaced_qty" not in inv_columns:
+            conn.execute(
+                "ALTER TABLE inventory_state "
+                "ADD COLUMN misplaced_qty INTEGER NOT NULL DEFAULT 0"
             )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS processed_events ("
@@ -567,8 +689,43 @@ class SqliteInventoryRepository:
             "confidence REAL NOT NULL, "
             "created_at_ms INTEGER NOT NULL, "
             "expires_at_ms INTEGER NOT NULL, "
-            "alerted INTEGER NOT NULL DEFAULT 0"
+            "alerted INTEGER NOT NULL DEFAULT 0, "
+            "cart_id TEXT, "
+            "lot_state TEXT NOT NULL DEFAULT 'IN_CART'"
             ")"
+        )
+        lot_columns = {
+            str(col["name"])
+            for col in conn.execute("PRAGMA table_info(pending_removal_lots)").fetchall()
+        }
+        if "cart_id" not in lot_columns:
+            conn.execute("ALTER TABLE pending_removal_lots ADD COLUMN cart_id TEXT")
+        if "lot_state" not in lot_columns:
+            conn.execute(
+                "ALTER TABLE pending_removal_lots "
+                "ADD COLUMN lot_state TEXT NOT NULL DEFAULT 'IN_CART'"
+            )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS misplaced_items ("
+            "drop_id TEXT PRIMARY KEY, "
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "product_name TEXT NOT NULL, "
+            "home_bay_id TEXT NOT NULL, "
+            "found_zone_id TEXT NOT NULL, "
+            "found_label TEXT NOT NULL, "
+            "pos_x REAL NOT NULL, "
+            "pos_y REAL NOT NULL DEFAULT 0.0, "
+            "pos_z REAL NOT NULL, "
+            "quantity INTEGER NOT NULL CHECK (quantity > 0), "
+            "status TEXT NOT NULL, "
+            "created_at_ms INTEGER NOT NULL, "
+            "recovered_at_ms INTEGER"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_misplaced_scenario_status "
+            "ON misplaced_items (scenario_id, status, created_at_ms)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS alerts ("
@@ -861,6 +1018,45 @@ class SqliteInventoryRepository:
         self._require_scenario(scenario_id)
         return dict(self._assignments[scenario_id])
 
+    def get_misplaced_items(self, scenario_id: ScenarioId) -> list[MisplacedItem]:
+        self._require_scenario(scenario_id)
+        return list(self._misplaced_items[scenario_id])
+
+    async def mark_misplaced_dispatched(
+        self,
+        scenario_id: ScenarioId,
+        drop_id: str,
+    ) -> MisplacedItem | None:
+        self._require_scenario(scenario_id)
+        async with self._locks[scenario_id]:
+            def _tx(conn: sqlite3.Connection) -> MisplacedItem | None:
+                row = conn.execute(
+                    "SELECT * FROM misplaced_items WHERE scenario_id = ? AND drop_id = ?",
+                    (scenario_id, drop_id),
+                ).fetchone()
+                if row is None or str(row["status"]) != "MISPLACED":
+                    return None
+                conn.execute(
+                    (
+                        "UPDATE misplaced_items SET status = 'RETRIEVAL_DISPATCHED' "
+                        "WHERE scenario_id = ? AND drop_id = ?"
+                    ),
+                    (scenario_id, drop_id),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM misplaced_items WHERE scenario_id = ? AND drop_id = ?",
+                    (scenario_id, drop_id),
+                ).fetchone()
+                return self._row_to_misplaced_item(updated_row) if updated_row is not None else None
+
+            updated = await self._run_db(_tx)
+            if updated is not None:
+                self._misplaced_items[scenario_id] = [
+                    updated if item.drop_id == drop_id else item
+                    for item in self._misplaced_items[scenario_id]
+                ]
+            return updated
+
     async def apply_event(
         self,
         event: StoreEventPayload,
@@ -887,6 +1083,8 @@ class SqliteInventoryRepository:
                 ReconciliationAlert | None,
                 ABMetrics | None,
                 int | None,
+                MisplacedItem | None,
+                str | None,
             ]:
                 existing = conn.execute(
                     "SELECT response_json FROM processed_events WHERE event_id = ?",
@@ -898,6 +1096,8 @@ class SqliteInventoryRepository:
                         stored.model_copy(update={"deduplicated": True}),
                         None,
                         False,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -917,11 +1117,16 @@ class SqliteInventoryRepository:
                 self._upsert_inventory_state(conn, outcome.next_state)
 
                 if outcome.matched_pending_removals > 0:
+                    consume_state = (
+                        "MISPLACED" if event.event_type == "MISPLACED_RECOVERED" else "IN_CART"
+                    )
                     self._consume_pending_lots_fifo(
                         conn,
                         event.scenario_id,
                         event.sku_id,
                         outcome.matched_pending_removals,
+                        cart_id=event.cart_id,
+                        lot_state=consume_state,
                     )
 
                 if outcome.new_pending_removal_qty > 0:
@@ -930,8 +1135,8 @@ class SqliteInventoryRepository:
                         (
                             "INSERT INTO pending_removal_lots ("
                             "lot_id, scenario_id, sku_id, remaining_qty, confidence, "
-                            "created_at_ms, expires_at_ms, alerted"
-                            ") VALUES (?, ?, ?, ?, ?, ?, ?, 0)"
+                            "created_at_ms, expires_at_ms, alerted, cart_id, lot_state"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'IN_CART')"
                         ),
                         (
                             f"lot:{event.event_id}",
@@ -941,8 +1146,86 @@ class SqliteInventoryRepository:
                             event.confidence,
                             ts,
                             expires_at_ms,
+                            event.cart_id,
                         ),
                     )
+
+                new_misplaced: MisplacedItem | None = None
+                recovered_drop_id: str | None = None
+                if event.event_type == "ITEM_MISPLACED":
+                    drop_id = event.drop_id or f"drop:{uuid4().hex[:10]}"
+                    expires_at_ms = ts + scenario_settings.reconciliation_window_seconds * 1000
+                    self._mark_pending_lots_misplaced(
+                        conn=conn,
+                        scenario_id=event.scenario_id,
+                        sku_id=event.sku_id,
+                        quantity=event.quantity,
+                        cart_id=event.cart_id,
+                        now_ms=ts,
+                        expires_at_ms=expires_at_ms,
+                        drop_id=drop_id,
+                    )
+                    pos = event.position or Vec3(x=-1.2, y=0.0, z=3.8)
+                    zone_id = event.found_zone_id or "DECOR-01"
+                    zone_label = event.found_label or "Góndola lateral"
+                    conn.execute(
+                        (
+                            "INSERT INTO misplaced_items ("
+                            "drop_id, scenario_id, sku_id, product_name, home_bay_id, "
+                            "found_zone_id, found_label, pos_x, pos_y, pos_z, "
+                            "quantity, status, created_at_ms, recovered_at_ms"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MISPLACED', ?, NULL)"
+                        ),
+                        (
+                            drop_id,
+                            event.scenario_id,
+                            product.sku_id,
+                            product.name,
+                            product.bay_id,
+                            zone_id,
+                            zone_label,
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            event.quantity,
+                            ts,
+                        ),
+                    )
+                    new_misplaced = MisplacedItem(
+                        drop_id=drop_id,
+                        scenario_id=event.scenario_id,
+                        sku_id=product.sku_id,
+                        product_name=product.name,
+                        home_bay_id=product.bay_id,
+                        found_zone_id=zone_id,
+                        found_label=zone_label,
+                        position=pos,
+                        quantity=event.quantity,
+                        status="MISPLACED",
+                        created_at_ms=ts,
+                    )
+                elif event.event_type == "MISPLACED_RECOVERED":
+                    target_drop_id = event.drop_id
+                    if target_drop_id is None:
+                        oldest = conn.execute(
+                            (
+                                "SELECT drop_id FROM misplaced_items "
+                                "WHERE scenario_id = ? AND sku_id = ? AND status != 'RECOVERED' "
+                                "ORDER BY created_at_ms ASC LIMIT 1"
+                            ),
+                            (event.scenario_id, event.sku_id),
+                        ).fetchone()
+                        if oldest is not None:
+                            target_drop_id = str(oldest["drop_id"])
+                    if target_drop_id is not None:
+                        conn.execute(
+                            (
+                                "UPDATE misplaced_items SET status = 'RECOVERED', "
+                                "recovered_at_ms = ? WHERE scenario_id = ? AND drop_id = ?"
+                            ),
+                            (ts, event.scenario_id, target_drop_id),
+                        )
+                        recovered_drop_id = target_drop_id
 
                 generated_alert: ReconciliationAlert | None = None
                 if outcome.alert_spec is not None:
@@ -1039,6 +1322,8 @@ class SqliteInventoryRepository:
                     generated_alert,
                     next_metrics,
                     next_seq,
+                    new_misplaced,
+                    recovered_drop_id,
                 )
 
             (
@@ -1049,6 +1334,8 @@ class SqliteInventoryRepository:
                 generated_alert,
                 next_metrics,
                 next_seq,
+                new_misplaced,
+                recovered_drop_id,
             ) = await self._run_db(_tx)
             if next_state is None:
                 return response
@@ -1058,6 +1345,14 @@ class SqliteInventoryRepository:
                 self._assignments[event.scenario_id].pop(event.sku_id, None)
             elif assignment_next is not None:
                 self._assignments[event.scenario_id][event.sku_id] = assignment_next
+            if new_misplaced is not None:
+                self._misplaced_items[event.scenario_id].append(new_misplaced)
+            if recovered_drop_id is not None:
+                self._misplaced_items[event.scenario_id] = [
+                    item
+                    for item in self._misplaced_items[event.scenario_id]
+                    if item.drop_id != recovered_drop_id
+                ]
             if generated_alert is not None:
                 self._alerts[event.scenario_id].insert(0, generated_alert)
             if next_metrics is not None:
@@ -1471,6 +1766,10 @@ class SqliteInventoryRepository:
                     (scenario_id,),
                 )
                 conn.execute(
+                    "DELETE FROM misplaced_items WHERE scenario_id = ?",
+                    (scenario_id,),
+                )
+                conn.execute(
                     "DELETE FROM metrics_history WHERE scenario_id = ?",
                     (scenario_id,),
                 )
@@ -1494,6 +1793,7 @@ class SqliteInventoryRepository:
             self._metrics[scenario_id] = self._default_metrics(scenario_id)
             self._metrics_history[scenario_id] = []
             self._assignments[scenario_id] = {}
+            self._misplaced_items[scenario_id] = []
             self._seqs[scenario_id] = next_seq
             return ScenarioResetResponse(
                 scenario_id=scenario_id,

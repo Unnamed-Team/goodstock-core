@@ -322,6 +322,8 @@ class RestockOptimizer:
                     "shelf_capacity": product.shelf_capacity,
                     "backroom_stock": state.backroom_stock,
                     "pending_removals": state.pending_removals,
+                    "active_cart_qty": state.active_cart_qty,
+                    "misplaced_qty": state.misplaced_qty,
                     "store_total_stock": store_total,
                     "assignment_status": assign_status,
                     "dispatched_at_ms": dispatched_ms,

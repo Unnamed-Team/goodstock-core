@@ -307,3 +307,123 @@ async def test_scenario_isolation_sim_lider_does_not_affect_live_camera(
     assert repo.get_alerts("live_camera") == live_alerts_before
     assert repo.get_metrics("live_camera") == live_metrics_before
     assert repo.get_seq("live_camera") == live_seq_before
+
+
+async def test_captive_cart_misplaced_drop_pos_sale_and_recovery_invariants(
+    repo: SqliteInventoryRepository,
+    catalog: CatalogContract,
+) -> None:
+    from src.engine.dark_inventory import ParticleFilterEngine
+    from src.gen.contracts import Vec3
+
+    sku_id = "SKU-LECHE-COLUN"
+    initial = repo.get_inventory_map("sim_lider")[sku_id]
+
+    rem_res = await repo.apply_event(
+        StoreEventPayload(
+            event_id="cart-pick-1",
+            scenario_id="sim_lider",
+            sku_id=sku_id,
+            event_type="SHELF_REMOVAL",
+            quantity=3,
+            confidence=0.96,
+            cart_id="cart-sim-1",
+            timestamp_ms=3_000_000,
+        ),
+        now_ms=3_000_000,
+    )
+    assert rem_res.state.observed_shelf_stock == initial.observed_shelf_stock - 3
+    assert rem_res.state.active_cart_qty == 3
+    assert rem_res.state.misplaced_qty == 0
+    assert rem_res.state.pending_removals == 3
+    assert rem_res.state.erp_stock == initial.erp_stock
+
+    drop_res = await repo.apply_event(
+        StoreEventPayload(
+            event_id="cart-drop-1",
+            scenario_id="sim_lider",
+            sku_id=sku_id,
+            event_type="ITEM_MISPLACED",
+            quantity=1,
+            confidence=0.94,
+            cart_id="cart-sim-1",
+            drop_id="drop-test-1",
+            found_zone_id="DECOR-IZQ-N",
+            found_label="Góndola lateral izquierda",
+            position=Vec3(x=-4.4, y=0.0, z=2.9),
+            timestamp_ms=3_001_000,
+        ),
+        now_ms=3_001_000,
+    )
+    assert drop_res.state.active_cart_qty == 2
+    assert drop_res.state.misplaced_qty == 1
+    assert drop_res.state.pending_removals == 3
+    assert drop_res.state.accounting_stock == initial.accounting_stock
+
+    misplaced_list = repo.get_misplaced_items("sim_lider")
+    assert len(misplaced_list) == 1
+    assert misplaced_list[0].drop_id == "drop-test-1"
+    assert misplaced_list[0].status == "MISPLACED"
+
+    pos_res = await repo.apply_event(
+        StoreEventPayload(
+            event_id="cart-pos-1",
+            scenario_id="sim_lider",
+            sku_id=sku_id,
+            event_type="POS_SALE",
+            quantity=2,
+            confidence=1.0,
+            cart_id="cart-sim-1",
+            timestamp_ms=3_002_000,
+        ),
+        now_ms=3_002_000,
+    )
+    assert pos_res.state.active_cart_qty == 0
+    assert pos_res.state.misplaced_qty == 1
+    assert pos_res.state.pending_removals == 1
+    assert pos_res.state.accounting_stock == initial.accounting_stock - 2
+    assert pos_res.state.erp_stock == initial.erp_stock - 2
+
+    pf_cart = ParticleFilterEngine(catalog=catalog, seed=7)
+    pf_misplaced = ParticleFilterEngine(catalog=catalog, seed=7)
+    state_only_cart = pos_res.state.model_copy(
+        update={
+            "observed_shelf_stock": 5,
+            "pending_removals": 4,
+            "active_cart_qty": 4,
+            "misplaced_qty": 0,
+        }
+    )
+    state_with_misplaced = pos_res.state.model_copy(
+        update={
+            "observed_shelf_stock": 5,
+            "pending_removals": 4,
+            "active_cart_qty": 0,
+            "misplaced_qty": 4,
+        }
+    )
+    est_cart = pf_cart.estimate_batch("sim_lider", [state_only_cart])[sku_id]
+    est_misplaced = pf_misplaced.estimate_batch("sim_lider", [state_with_misplaced])[sku_id]
+    assert est_misplaced.stockout_probability >= est_cart.stockout_probability
+
+    dispatched = await repo.mark_misplaced_dispatched("sim_lider", "drop-test-1")
+    assert dispatched is not None
+    assert dispatched.status == "RETRIEVAL_DISPATCHED"
+
+    rec_res = await repo.apply_event(
+        StoreEventPayload(
+            event_id="cart-rec-1",
+            scenario_id="sim_lider",
+            sku_id=sku_id,
+            event_type="MISPLACED_RECOVERED",
+            quantity=1,
+            confidence=1.0,
+            drop_id="drop-test-1",
+            timestamp_ms=3_003_000,
+        ),
+        now_ms=3_003_000,
+    )
+    assert rec_res.state.misplaced_qty == 0
+    assert rec_res.state.pending_removals == 0
+    assert rec_res.state.observed_shelf_stock == initial.observed_shelf_stock - 2
+    assert repo.get_misplaced_items("sim_lider") == []

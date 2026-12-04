@@ -42,11 +42,14 @@ from src.engine.restock_optimizer import RestockOptimizer
 from src.gen.contracts import (
     ABMetrics,
     AcceptSubstituteRequest,
+    ActiveShopperCart,
     AlertReviewRequest,
+    CartLineItem,
     CatalogContract,
     CheckoutLineResult,
     CheckoutRequest,
     CheckoutResponse,
+    MisplacedItem,
     ProductSpec,
     ReconciliationAlert,
     RestockDispatchRequest,
@@ -56,6 +59,7 @@ from src.gen.contracts import (
     SkuInventoryState,
     StoreAnchorsContract,
     StoreEventPayload,
+    Vec3,
     WsEnvelope,
     WsFrameType,
     WsInboundTelemetry,
@@ -63,6 +67,16 @@ from src.gen.contracts import (
 from src.storage.sqlite_repo import SqliteInventoryRepository
 
 SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
+SIM_SHOPPER_COUNT = 3
+MAX_CART_UNITS = 6
+CHECKOUT_TARGET = Vec3(x=7.4, y=0.0, z=1.8)
+MISPLACED_DROP_SPOTS: tuple[tuple[str, str, Vec3], ...] = (
+    ("DECOR-IZQ-N", "Góndola lateral izquierda", Vec3(x=-4.4, y=0.0, z=2.9)),
+    ("DECOR-IZQ-S", "Góndola lateral izquierda", Vec3(x=-4.4, y=0.0, z=4.5)),
+    ("DECOR-CEN-N", "Góndola lateral central", Vec3(x=-0.4, y=0.0, z=2.9)),
+    ("DECOR-CEN-S", "Góndola lateral central", Vec3(x=-0.4, y=0.0, z=4.5)),
+    ("FRIDGE-ZONE", "Zona refrigerados", Vec3(x=6.8, y=0.0, z=-5.5)),
+)
 
 
 def _now_ms() -> int:
@@ -153,9 +167,35 @@ class GoodStockRuntime:
             bay.bay_id: bay.camera_id for bay in anchors.bays
         }
         self.restock_workers: dict[tuple[ScenarioId, str], asyncio.Task[None]] = {}
+        self.misplaced_workers: dict[tuple[ScenarioId, str], asyncio.Task[None]] = {}
+        self.active_carts: dict[ScenarioId, list[ActiveShopperCart]] = {
+            "sim_lider": self._initial_sim_carts(),
+            "live_camera": [],
+        }
         self.shopper_sim_enabled: bool = (
             os.environ.get("GOODSTOCK_ENABLE_SHOPPER_SIM", "1") != "0"
             and "PYTEST_CURRENT_TEST" not in os.environ
+        )
+
+    @staticmethod
+    def _initial_sim_carts() -> list[ActiveShopperCart]:
+        return [
+            ActiveShopperCart(
+                cart_id=f"cart-sim-{slot + 1}",
+                shopper_slot=slot,
+                phase="BROWSING",
+                max_capacity=MAX_CART_UNITS,
+                total_units=0,
+                items=[],
+                target_sku_id=None,
+                target_position=None,
+            )
+            for slot in range(SIM_SHOPPER_COUNT)
+        ]
+
+    def reset_carts(self, scenario_id: ScenarioId) -> None:
+        self.active_carts[scenario_id] = (
+            self._initial_sim_carts() if scenario_id == "sim_lider" else []
         )
 
     async def recompute_engine(self, scenario_id: ScenarioId) -> list[RestockTask]:
@@ -205,6 +245,8 @@ class GoodStockRuntime:
             inventory=self.repo.get_inventory(scenario_id),
             tasks=list(self.tasks_cache.get(scenario_id, [])),
             alerts=self.repo.get_alerts(scenario_id),
+            active_carts=list(self.active_carts.get(scenario_id, [])),
+            misplaced_items=self.repo.get_misplaced_items(scenario_id),
             metrics=self.repo.get_metrics(scenario_id),
             ack_event_id=ack_event_id,
         )
@@ -355,90 +397,32 @@ def create_app(
             if runtime.restock_workers.get(key) is asyncio.current_task():
                 runtime.restock_workers.pop(key, None)
 
-    async def _shopper_simulation_loop() -> None:
-        rng = random.Random(2026)
-        while True:
-            await asyncio.sleep(2.4)
-            if (
-                not runtime.shopper_sim_enabled
-                or not runtime.repo.get_settings("sim_lider").shopper_sim_enabled
-            ):
-                continue
-            scenario_id: ScenarioId = "sim_lider"
-            inventory_map = runtime.repo.get_inventory_map(scenario_id)
-            assignments = runtime.repo.get_assignments(scenario_id)
-            roll = rng.random()
-
-            if roll < 0.72:
-                candidates: list[tuple[ProductSpec, SkuInventoryState]] = []
-                for product in runtime.catalog.products:
-                    state = inventory_map.get(product.sku_id)
-                    if state is not None and state.observed_shelf_stock > 0:
-                        candidates.append((product, state))
-                if not candidates:
-                    continue
-                weights = [
-                    max(0.5, prod.hourly_velocity)
-                    * (0.35 if prod.sku_id in assignments else 1.0)
-                    for prod, _ in candidates
-                ]
-                chosen_prod, chosen_state = rng.choices(candidates, weights=weights, k=1)[0]
-                qty = min(chosen_state.observed_shelf_stock, 2 if rng.random() < 0.25 else 1)
-                camera_id = runtime.bay_to_camera.get(chosen_prod.bay_id, "CAM-PASILLO-01")
-                event = StoreEventPayload(
-                    event_id=f"sim-shopper-{uuid4()}",
-                    scenario_id=scenario_id,
-                    sku_id=chosen_prod.sku_id,
-                    event_type="SHELF_REMOVAL",
-                    quantity=qty,
-                    confidence=0.95,
-                    camera_id=camera_id,
-                    timestamp_ms=_now_ms(),
-                )
-            elif roll < 0.92:
-                cart_candidates = [
-                    (runtime.products_by_sku[sku], st)
-                    for sku, st in inventory_map.items()
-                    if st.pending_removals > 0
-                    and st.accounting_stock >= 1
-                    and sku in runtime.products_by_sku
-                ]
-                if not cart_candidates:
-                    continue
-                chosen_prod, chosen_state = rng.choice(cart_candidates)
-                qty = min(chosen_state.pending_removals, chosen_state.accounting_stock, 2)
-                event = StoreEventPayload(
-                    event_id=f"sim-pos-{uuid4()}",
-                    scenario_id=scenario_id,
-                    sku_id=chosen_prod.sku_id,
-                    event_type="POS_SALE",
-                    quantity=qty,
-                    confidence=1.0,
-                    timestamp_ms=_now_ms(),
-                )
-            else:
-                return_candidates = [
-                    (runtime.products_by_sku[sku], st)
-                    for sku, st in inventory_map.items()
-                    if st.pending_removals > 0
-                    and sku in runtime.products_by_sku
-                    and st.observed_shelf_stock < runtime.products_by_sku[sku].shelf_capacity
-                ]
-                if not return_candidates:
-                    continue
-                chosen_prod, _ = rng.choice(return_candidates)
-                camera_id = runtime.bay_to_camera.get(chosen_prod.bay_id, "CAM-PASILLO-01")
-                event = StoreEventPayload(
-                    event_id=f"sim-return-{uuid4()}",
-                    scenario_id=scenario_id,
-                    sku_id=chosen_prod.sku_id,
-                    event_type="SHELF_RETURN",
-                    quantity=1,
-                    confidence=0.93,
-                    camera_id=camera_id,
-                    timestamp_ms=_now_ms(),
-                )
-
+    async def _run_misplaced_recovery_worker(
+        scenario_id: ScenarioId,
+        drop_id: str,
+        sku_id: str,
+        quantity: int,
+    ) -> None:
+        key = (scenario_id, drop_id)
+        try:
+            await asyncio.sleep(3.2)
+            dispatched = await runtime.repo.mark_misplaced_dispatched(scenario_id, drop_id)
+            if dispatched is None:
+                return
+            await runtime.ws_hub.broadcast(
+                runtime.build_envelope(scenario_id, "INVENTORY_UPDATED")
+            )
+            await asyncio.sleep(5.5)
+            event = StoreEventPayload(
+                event_id=f"sim-recover-{drop_id}-{uuid4().hex[:8]}",
+                scenario_id=scenario_id,
+                sku_id=sku_id,
+                event_type="MISPLACED_RECOVERED",
+                quantity=quantity,
+                confidence=1.0,
+                drop_id=drop_id,
+                timestamp_ms=_now_ms(),
+            )
             with contextlib.suppress(GoodStockDomainError):
                 await runtime.repo.apply_event(event)
                 await runtime.recompute_engine(scenario_id)
@@ -447,6 +431,216 @@ def create_app(
                         scenario_id,
                         "INVENTORY_UPDATED",
                         ack_event_id=event.event_id,
+                    )
+                )
+        finally:
+            if runtime.misplaced_workers.get(key) is asyncio.current_task():
+                runtime.misplaced_workers.pop(key, None)
+
+    def _schedule_misplaced_recovery(scenario_id: ScenarioId, item: MisplacedItem) -> None:
+        key = (scenario_id, item.drop_id)
+        existing = runtime.misplaced_workers.get(key)
+        if existing is not None and not existing.done():
+            return
+        runtime.misplaced_workers[key] = asyncio.create_task(
+            _run_misplaced_recovery_worker(
+                scenario_id=scenario_id,
+                drop_id=item.drop_id,
+                sku_id=item.sku_id,
+                quantity=item.quantity,
+            )
+        )
+
+    async def _shopper_simulation_loop() -> None:
+        rng = random.Random(2026)
+        shopper_targets: dict[str, int] = {
+            f"cart-sim-{slot + 1}": rng.randint(3, MAX_CART_UNITS)
+            for slot in range(SIM_SHOPPER_COUNT)
+        }
+        slot_cursor = 0
+        while True:
+            await asyncio.sleep(2.2)
+            if (
+                not runtime.shopper_sim_enabled
+                or not runtime.repo.get_settings("sim_lider").shopper_sim_enabled
+            ):
+                continue
+            scenario_id: ScenarioId = "sim_lider"
+            carts = runtime.active_carts.get(scenario_id)
+            if not carts:
+                runtime.reset_carts(scenario_id)
+                carts = runtime.active_carts[scenario_id]
+
+            for pending_drop in runtime.repo.get_misplaced_items(scenario_id):
+                if pending_drop.status == "MISPLACED":
+                    _schedule_misplaced_recovery(scenario_id, pending_drop)
+
+            slot = slot_cursor % len(carts)
+            slot_cursor += 1
+            cart = carts[slot]
+            cart_id = cart.cart_id
+            items_map: dict[str, int] = {line.sku_id: line.quantity for line in cart.items}
+            total_units = sum(items_map.values())
+            target_units = shopper_targets.get(cart_id, MAX_CART_UNITS)
+            inventory_map = runtime.repo.get_inventory_map(scenario_id)
+            assignments = runtime.repo.get_assignments(scenario_id)
+
+            if cart.phase == "CHECKOUT" and total_units > 0:
+                last_ack: str | None = None
+                for sku_id, line_qty in list(items_map.items()):
+                    st = inventory_map.get(sku_id)
+                    if st is None:
+                        continue
+                    sell_qty = min(line_qty, st.active_cart_qty, st.accounting_stock)
+                    if sell_qty <= 0:
+                        continue
+                    pos_event = StoreEventPayload(
+                        event_id=f"sim-pos-{cart_id}-{uuid4().hex[:10]}",
+                        scenario_id=scenario_id,
+                        sku_id=sku_id,
+                        event_type="POS_SALE",
+                        quantity=sell_qty,
+                        confidence=1.0,
+                        cart_id=cart_id,
+                        timestamp_ms=_now_ms(),
+                    )
+                    with contextlib.suppress(GoodStockDomainError):
+                        await runtime.repo.apply_event(pos_event)
+                        last_ack = pos_event.event_id
+                carts[slot] = ActiveShopperCart(
+                    cart_id=cart_id,
+                    shopper_slot=slot,
+                    phase="BROWSING",
+                    max_capacity=MAX_CART_UNITS,
+                    total_units=0,
+                    items=[],
+                    target_sku_id=None,
+                    target_position=None,
+                )
+                shopper_targets[cart_id] = rng.randint(3, MAX_CART_UNITS)
+                await runtime.recompute_engine(scenario_id)
+                await runtime.ws_hub.broadcast(
+                    runtime.build_envelope(scenario_id, "INVENTORY_UPDATED", ack_event_id=last_ack)
+                )
+                continue
+
+            if total_units >= target_units or total_units >= MAX_CART_UNITS:
+                carts[slot] = ActiveShopperCart(
+                    cart_id=cart_id,
+                    shopper_slot=slot,
+                    phase="CHECKOUT",
+                    max_capacity=MAX_CART_UNITS,
+                    total_units=total_units,
+                    items=[CartLineItem(sku_id=k, quantity=v) for k, v in items_map.items()],
+                    target_sku_id=None,
+                    target_position=CHECKOUT_TARGET,
+                )
+                await runtime.ws_hub.broadcast(
+                    runtime.build_envelope(scenario_id, "INVENTORY_UPDATED")
+                )
+                continue
+
+            if total_units >= 2 and rng.random() < 0.18:
+                drop_sku = rng.choice(list(items_map.keys()))
+                zone_id, zone_label, drop_pos = rng.choice(MISPLACED_DROP_SPOTS)
+                drop_id = f"drop-{uuid4().hex[:10]}"
+                misplaced_event = StoreEventPayload(
+                    event_id=f"sim-misplaced-{drop_id}",
+                    scenario_id=scenario_id,
+                    sku_id=drop_sku,
+                    event_type="ITEM_MISPLACED",
+                    quantity=1,
+                    confidence=0.94,
+                    cart_id=cart_id,
+                    drop_id=drop_id,
+                    found_zone_id=zone_id,
+                    found_label=zone_label,
+                    position=drop_pos,
+                    timestamp_ms=_now_ms(),
+                )
+                with contextlib.suppress(GoodStockDomainError):
+                    await runtime.repo.apply_event(misplaced_event)
+                    items_map[drop_sku] -= 1
+                    if items_map[drop_sku] <= 0:
+                        items_map.pop(drop_sku, None)
+                    next_total = sum(items_map.values())
+                    carts[slot] = ActiveShopperCart(
+                        cart_id=cart_id,
+                        shopper_slot=slot,
+                        phase="DROPPING_MISPLACED",
+                        max_capacity=MAX_CART_UNITS,
+                        total_units=next_total,
+                        items=[CartLineItem(sku_id=k, quantity=v) for k, v in items_map.items()],
+                        target_sku_id=drop_sku,
+                        target_position=drop_pos,
+                    )
+                    for item in runtime.repo.get_misplaced_items(scenario_id):
+                        if item.drop_id == drop_id:
+                            _schedule_misplaced_recovery(scenario_id, item)
+                            break
+                    await runtime.recompute_engine(scenario_id)
+                    await runtime.ws_hub.broadcast(
+                        runtime.build_envelope(
+                            scenario_id,
+                            "INVENTORY_UPDATED",
+                            ack_event_id=misplaced_event.event_id,
+                        )
+                    )
+                continue
+
+            candidates: list[tuple[ProductSpec, SkuInventoryState]] = []
+            for product in runtime.catalog.products:
+                state = inventory_map.get(product.sku_id)
+                if state is not None and state.observed_shelf_stock > 0:
+                    candidates.append((product, state))
+            if not candidates:
+                continue
+            weights = [
+                max(0.5, prod.hourly_velocity)
+                * (0.35 if prod.sku_id in assignments else 1.0)
+                for prod, _ in candidates
+            ]
+            chosen_prod, chosen_state = rng.choices(candidates, weights=weights, k=1)[0]
+            remaining_space = max(0, MAX_CART_UNITS - total_units)
+            if remaining_space <= 0:
+                continue
+            qty = min(
+                chosen_state.observed_shelf_stock,
+                remaining_space,
+                2 if rng.random() < 0.25 else 1,
+            )
+            camera_id = runtime.bay_to_camera.get(chosen_prod.bay_id, "CAM-PASILLO-01")
+            pick_event = StoreEventPayload(
+                event_id=f"sim-shopper-{uuid4()}",
+                scenario_id=scenario_id,
+                sku_id=chosen_prod.sku_id,
+                event_type="SHELF_REMOVAL",
+                quantity=qty,
+                confidence=0.95,
+                camera_id=camera_id,
+                cart_id=cart_id,
+                timestamp_ms=_now_ms(),
+            )
+            with contextlib.suppress(GoodStockDomainError):
+                await runtime.repo.apply_event(pick_event)
+                items_map[chosen_prod.sku_id] = items_map.get(chosen_prod.sku_id, 0) + qty
+                next_total = sum(items_map.values())
+                carts[slot] = ActiveShopperCart(
+                    cart_id=cart_id,
+                    shopper_slot=slot,
+                    phase="PICKING",
+                    max_capacity=MAX_CART_UNITS,
+                    total_units=next_total,
+                    items=[CartLineItem(sku_id=k, quantity=v) for k, v in items_map.items()],
+                    target_sku_id=chosen_prod.sku_id,
+                    target_position=None,
+                )
+                await runtime.recompute_engine(scenario_id)
+                await runtime.ws_hub.broadcast(
+                    runtime.build_envelope(
+                        scenario_id,
+                        "INVENTORY_UPDATED",
+                        ack_event_id=pick_event.event_id,
                     )
                 )
 
@@ -472,6 +666,10 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await shopper_task
             for worker in list(runtime.restock_workers.values()):
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            for worker in list(runtime.misplaced_workers.values()):
                 worker.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await worker
@@ -703,6 +901,34 @@ def create_app(
     )
     async def get_scene_anchors() -> StoreAnchorsContract:
         return runtime.anchors
+
+    @app.get(
+        "/api/misplaced",
+        response_model=list[MisplacedItem],
+        tags=["inventory"],
+        operation_id="list_misplaced_items",
+        summary="list_misplaced_stock_items",
+        description="read_only; returns active misplaced stock dispersed in wrong locations",
+        responses=scenario_404_resp,
+    )
+    async def get_misplaced_items(
+        scenario_id: ScenarioQuery = "sim_lider",
+    ) -> list[MisplacedItem]:
+        return runtime.repo.get_misplaced_items(scenario_id)
+
+    @app.get(
+        "/api/carts",
+        response_model=list[ActiveShopperCart],
+        tags=["inventory"],
+        operation_id="list_active_carts",
+        summary="list_active_shopper_carts",
+        description="read_only; returns active in-store shopper carts with captive stock",
+        responses=scenario_404_resp,
+    )
+    async def get_active_carts(
+        scenario_id: ScenarioQuery = "sim_lider",
+    ) -> list[ActiveShopperCart]:
+        return list(runtime.active_carts.get(scenario_id, []))
 
     @app.post(
         "/api/events",
@@ -936,7 +1162,15 @@ def create_app(
                     worker.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await worker
+        for key in list(runtime.misplaced_workers.keys()):
+            if key[0] == scenario_id:
+                worker = runtime.misplaced_workers.pop(key, None)
+                if worker is not None and not worker.done():
+                    worker.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await worker
         response = await runtime.repo.reset_scenario(scenario_id)
+        runtime.reset_carts(scenario_id)
         runtime.particle_filter.reset(scenario_id)
         await runtime.recompute_engine(scenario_id)
         await runtime.ws_hub.broadcast(

@@ -15,6 +15,8 @@ type EventType = Literal[
     "SHELF_REPLENISH",
     "HUMAN_ADJUSTMENT",
     "PHANTOM_INJECTED",
+    "ITEM_MISPLACED",
+    "MISPLACED_RECOVERED",
 ]
 
 type AlertStatus = Literal[
@@ -28,6 +30,7 @@ type AlertKind = Literal[
     "UNRECONCILED_REMOVAL_WINDOW",
     "LOW_CONFIDENCE_VISION",
     "PHANTOM_STOCK_DETECTED",
+    "MISPLACED_STOCK_DETECTED",
 ]
 
 type HumanResolutionAction = Literal["APPROVE_ADJUSTMENT", "MARK_RETURNED", "DISMISS"]
@@ -179,6 +182,16 @@ class SkuInventoryState(BaseModel):
     accounting_stock: int = Field(ge=0, description="unit:units; internal_accounting_stock")
     observed_shelf_stock: int = Field(ge=0, description="unit:units; vision_observed_shelf_stock")
     pending_removals: int = Field(ge=0, description="unit:units; unpurchased_cart_units")
+    active_cart_qty: int = Field(
+        default=0,
+        ge=0,
+        description="unit:units; active_shopper_cart_units",
+    )
+    misplaced_qty: int = Field(
+        default=0,
+        ge=0,
+        description="unit:units; dispersed_wrong_location_units",
+    )
     backroom_stock: int = Field(default=0, ge=0, description="unit:units; backroom_reserve_stock")
     active_reservations: int = Field(ge=0, description="unit:units; ecommerce_reserved_stock")
     available_online: int = Field(ge=0, description="unit:units; online_sellable_stock")
@@ -210,6 +223,8 @@ class RestockTask(BaseModel):
     shelf_capacity: int = Field(description="unit:units; max_visible_shelf_capacity")
     backroom_stock: int = Field(default=0, description="unit:units; backroom_reserve_stock")
     pending_removals: int = Field(default=0, description="unit:units; unpurchased_cart_units")
+    active_cart_qty: int = Field(default=0, description="unit:units; active_shopper_cart_units")
+    misplaced_qty: int = Field(default=0, description="unit:units; dispersed_wrong_location_units")
     store_total_stock: int = Field(
         default=0,
         description="unit:units; invariant:shelf+pending+backroom",
@@ -308,6 +323,14 @@ class StoreEventPayload(BaseModel):
         default=None,
         description="nullable; id:order_reservation_key",
     )
+    cart_id: str | None = Field(default=None, description="nullable; id:shopper_cart_identifier")
+    drop_id: str | None = Field(default=None, description="nullable; id:misplaced_drop_identifier")
+    found_zone_id: str | None = Field(
+        default=None,
+        description="nullable; id:misplaced_zone_identifier",
+    )
+    found_label: str | None = Field(default=None, description="nullable; str:misplaced_zone_label")
+    position: Vec3 | None = Field(default=None, description="ref:Vec3; world_coordinates")
     timestamp_ms: int | None = Field(
         default=None,
         description="nullable; epoch_ms; client_event_timestamp",
@@ -425,6 +448,48 @@ class WsInboundTelemetry(BaseModel):
     )
 
 
+class ActiveShopperCart(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:ActiveShopperCart"},
+    )
+
+    cart_id: str = Field(description="nullable; id:shopper_cart_identifier")
+    shopper_slot: int = Field(ge=0, description="index:shopper_agent_slot")
+    phase: Literal["BROWSING", "PICKING", "DROPPING_MISPLACED", "CHECKOUT"] = Field(
+        description="enum:shopper_lifecycle_phase",
+    )
+    max_capacity: int = Field(ge=1, description="unit:units; cart_unit_limit")
+    total_units: int = Field(ge=0, description="unit:units; current_cart_unit_count")
+    items: list[CartLineItem] = Field(description="list:CartLineItem")
+    target_sku_id: str | None = Field(default=None, description="nullable; ref:ProductSpec.sku_id")
+    target_position: Vec3 | None = Field(
+        default=None,
+        description="nullable; ref:Vec3; navigation_target",
+    )
+
+
+class MisplacedItem(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "contract:MisplacedItem"},
+    )
+
+    drop_id: str = Field(description="nullable; id:misplaced_drop_identifier")
+    scenario_id: ScenarioId = Field(description="enum:ScenarioId")
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    product_name: str = Field(description="str:product_display_name")
+    home_bay_id: str = Field(description="id:shelf_bay_identifier")
+    found_zone_id: str = Field(description="nullable; id:misplaced_zone_identifier")
+    found_label: str = Field(description="nullable; str:misplaced_zone_label")
+    position: Vec3 = Field(description="ref:Vec3; world_coordinates")
+    quantity: int = Field(ge=1, description="unit:units; event_or_line_quantity")
+    status: Literal["MISPLACED", "RETRIEVAL_DISPATCHED", "RECOVERED"] = Field(
+        description="enum:status_code",
+    )
+    created_at_ms: int = Field(description="epoch_ms; created_timestamp")
+
+
 class WsEnvelope(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -438,5 +503,7 @@ class WsEnvelope(BaseModel):
     inventory: list[SkuInventoryState] = Field(description="list:SkuInventoryState")
     tasks: list[RestockTask] = Field(description="list:RestockTask")
     alerts: list[ReconciliationAlert] = Field(description="list:ReconciliationAlert")
+    active_carts: list[ActiveShopperCart] = Field(description="list:ActiveShopperCart")
+    misplaced_items: list[MisplacedItem] = Field(description="list:MisplacedItem")
     metrics: ABMetrics = Field(description="ref:ABMetrics")
     ack_event_id: str | None = Field(default=None, description="nullable; id:acknowledged_event_id")

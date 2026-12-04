@@ -81,6 +81,8 @@ def build_initial_inventory_state(
         accounting_stock=initial_accounting,
         observed_shelf_stock=initial_shelf,
         pending_removals=0,
+        active_cart_qty=0,
+        misplaced_qty=0,
         backroom_stock=initial_backroom,
         active_reservations=0,
         available_online=available,
@@ -117,7 +119,13 @@ def apply_store_event(
     next_erp = current.erp_stock
     next_accounting = current.accounting_stock
     next_observed = current.observed_shelf_stock
-    next_pending = current.pending_removals
+    effective_cart = max(
+        current.active_cart_qty,
+        max(0, current.pending_removals - current.misplaced_qty),
+    )
+    next_active_cart = effective_cart
+    next_misplaced = current.misplaced_qty
+    next_pending = next_active_cart + next_misplaced
     next_backroom = current.backroom_stock
     next_reservations = current.active_reservations
     matched_pending = 0
@@ -138,7 +146,8 @@ def apply_store_event(
                     },
                 )
             next_observed = current.observed_shelf_stock - qty
-            next_pending = current.pending_removals + qty
+            next_active_cart = effective_cart + qty
+            next_pending = next_active_cart + next_misplaced
             new_pending_qty = qty
             if event.confidence < low_confidence_threshold:
                 alert_spec = PendingAlertSpec(
@@ -153,31 +162,67 @@ def apply_store_event(
                 )
 
         case "SHELF_RETURN":
-            matched_pending = min(qty, current.pending_removals)
-            next_pending = current.pending_removals - matched_pending
+            matched_pending = min(qty, effective_cart)
+            next_active_cart = effective_cart - matched_pending
+            next_pending = next_active_cart + next_misplaced
             next_observed = min(
                 max(0, product.shelf_capacity),
                 current.observed_shelf_stock + qty,
             )
 
+        case "ITEM_MISPLACED":
+            if effective_cart < qty:
+                raise InvalidStateTransitionError(
+                    f"Stock en carro insuficiente para abandono disperso de {product.sku_id}: "
+                    f"en_carro={effective_cart}, solicitado={qty}.",
+                    details={
+                        "sku_id": current.sku_id,
+                        "active_cart_qty": effective_cart,
+                        "requested": qty,
+                    },
+                )
+            next_active_cart = effective_cart - qty
+            next_misplaced = current.misplaced_qty + qty
+            next_pending = next_active_cart + next_misplaced
+
+        case "MISPLACED_RECOVERED":
+            if current.misplaced_qty < qty:
+                raise InvalidStateTransitionError(
+                    f"Stock disperso insuficiente para recuperación de {product.sku_id}: "
+                    f"disperso={current.misplaced_qty}, solicitado={qty}.",
+                    details={
+                        "sku_id": current.sku_id,
+                        "misplaced_qty": current.misplaced_qty,
+                        "requested": qty,
+                    },
+                )
+            matched_pending = qty
+            next_misplaced = current.misplaced_qty - qty
+            next_pending = next_active_cart + next_misplaced
+            safe_cap = max(0, product.shelf_capacity)
+            next_observed = min(safe_cap, current.observed_shelf_stock + qty)
+            overflow = max(0, current.observed_shelf_stock + qty - safe_cap)
+            next_backroom = current.backroom_stock + overflow
+
         case "POS_SALE":
-            matched_pending = min(qty, current.pending_removals)
+            matched_pending = min(qty, effective_cart)
             unmatched = qty - matched_pending
             if current.accounting_stock < qty or current.observed_shelf_stock < unmatched:
                 raise InvalidStateTransitionError(
                     f"Stock insuficiente para venta POS de {product.sku_id}: "
                     f"contable={current.accounting_stock}, "
                     f"góndola={current.observed_shelf_stock}, "
-                    f"pendientes={current.pending_removals}, cantidad={qty}.",
+                    f"pendientes={effective_cart}, cantidad={qty}.",
                     details={
                         "sku_id": current.sku_id,
                         "accounting_stock": current.accounting_stock,
                         "observed_shelf_stock": current.observed_shelf_stock,
-                        "pending_removals": current.pending_removals,
+                        "pending_removals": effective_cart,
                         "requested": qty,
                     },
                 )
-            next_pending = current.pending_removals - matched_pending
+            next_active_cart = effective_cart - matched_pending
+            next_pending = next_active_cart + next_misplaced
             next_observed = current.observed_shelf_stock - unmatched
             next_accounting = current.accounting_stock - qty
             next_erp = max(0, current.erp_stock - qty)
@@ -275,6 +320,8 @@ def apply_store_event(
         accounting_stock=next_accounting,
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
+        active_cart_qty=next_active_cart,
+        misplaced_qty=next_misplaced,
         backroom_stock=next_backroom,
         active_reservations=next_reservations,
         available_online=next_available,
@@ -329,24 +376,45 @@ def apply_human_alert_resolution(
     is_removal_alert = alert.alert_kind in (
         "UNRECONCILED_REMOVAL_WINDOW",
         "LOW_CONFIDENCE_VISION",
+        "MISPLACED_STOCK_DETECTED",
     )
     next_erp = current.erp_stock
     next_accounting = current.accounting_stock
     next_observed = current.observed_shelf_stock
-    next_pending = current.pending_removals
+    effective_cart = max(
+        current.active_cart_qty,
+        max(0, current.pending_removals - current.misplaced_qty),
+    )
+    next_active_cart = effective_cart
+    next_misplaced = current.misplaced_qty
+    next_pending = next_active_cart + next_misplaced
     next_status: AlertStatus
+
+    def _deduct_pending(amount: int) -> None:
+        nonlocal next_active_cart, next_misplaced, next_pending
+        if alert.alert_kind == "MISPLACED_STOCK_DETECTED":
+            take_misplaced = min(amount, next_misplaced)
+            next_misplaced -= take_misplaced
+            rem = amount - take_misplaced
+            next_active_cart = max(0, next_active_cart - rem)
+        else:
+            take_cart = min(amount, next_active_cart)
+            next_active_cart -= take_cart
+            rem = amount - take_cart
+            next_misplaced = max(0, next_misplaced - rem)
+        next_pending = next_active_cart + next_misplaced
 
     match action:
         case "APPROVE_ADJUSTMENT":
             if is_removal_alert:
-                next_pending = max(0, current.pending_removals - min(qty, current.pending_removals))
+                _deduct_pending(min(qty, next_pending))
             next_accounting = max(0, current.accounting_stock - qty)
             next_erp = max(0, current.erp_stock - qty)
             next_status = "APPROVED_ADJUSTMENT"
 
         case "MARK_RETURNED":
             if is_removal_alert:
-                next_pending = max(0, current.pending_removals - min(qty, current.pending_removals))
+                _deduct_pending(min(qty, next_pending))
             next_observed = min(
                 max(0, product.shelf_capacity),
                 current.observed_shelf_stock + qty,
@@ -355,7 +423,7 @@ def apply_human_alert_resolution(
 
         case "DISMISS":
             if is_removal_alert:
-                next_pending = max(0, current.pending_removals - min(qty, current.pending_removals))
+                _deduct_pending(min(qty, next_pending))
             next_status = "DISMISSED"
 
         case _ as unreachable:
@@ -375,6 +443,8 @@ def apply_human_alert_resolution(
         accounting_stock=next_accounting,
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
+        active_cart_qty=next_active_cart,
+        misplaced_qty=next_misplaced,
         backroom_stock=current.backroom_stock,
         active_reservations=current.active_reservations,
         available_online=next_available,

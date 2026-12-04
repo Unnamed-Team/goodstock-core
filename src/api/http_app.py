@@ -92,11 +92,12 @@ SIM_SHOPPER_COUNT = 3
 MAX_CART_UNITS = 6
 CHECKOUT_TARGET = Vec3(x=7.4, y=0.0, z=1.8)
 MISPLACED_DROP_SPOTS: tuple[tuple[str, str, Vec3], ...] = (
-    ("DECOR-IZQ-N", "Góndola lateral izquierda", Vec3(x=-4.4, y=0.0, z=2.9)),
-    ("DECOR-IZQ-S", "Góndola lateral izquierda", Vec3(x=-4.4, y=0.0, z=4.5)),
-    ("DECOR-CEN-N", "Góndola lateral central", Vec3(x=-0.4, y=0.0, z=2.9)),
-    ("DECOR-CEN-S", "Góndola lateral central", Vec3(x=-0.4, y=0.0, z=4.5)),
-    ("FRIDGE-ZONE", "Zona refrigerados", Vec3(x=6.8, y=0.0, z=-5.5)),
+    ("DECOR-IZQ-EST-N", "Estante lateral izquierdo · Balda media", Vec3(x=-4.96, y=0.75, z=3.25)),
+    ("DECOR-IZQ-EST-S", "Estante lateral izquierdo · Balda media", Vec3(x=-4.96, y=0.75, z=4.35)),
+    ("DECOR-IZQ-OES", "Estante lateral izquierdo · Cara oeste", Vec3(x=-5.44, y=0.75, z=3.80)),
+    ("DECOR-CEN-EST-N", "Estante lateral central · Balda media", Vec3(x=-0.96, y=0.75, z=3.25)),
+    ("DECOR-CEN-EST-S", "Estante lateral central · Balda media", Vec3(x=-0.96, y=0.75, z=4.35)),
+    ("DECOR-CEN-OES", "Estante lateral central · Cara oeste", Vec3(x=-1.44, y=0.75, z=3.80)),
 )
 
 
@@ -428,7 +429,7 @@ def create_app(
     ) -> None:
         key = (scenario_id, drop_id)
         try:
-            await asyncio.sleep(3.2)
+            await asyncio.sleep(6.5)
             dispatched = await runtime.repo.mark_misplaced_dispatched(scenario_id, drop_id)
             if dispatched is None:
                 return
@@ -565,7 +566,17 @@ def create_app(
 
             if total_units >= 2 and rng.random() < 0.18:
                 drop_sku = rng.choice(list(items_map.keys()))
-                zone_id, zone_label, drop_pos = rng.choice(MISPLACED_DROP_SPOTS)
+                occupied_zones = {
+                    item.found_zone_id
+                    for item in runtime.repo.get_misplaced_items(scenario_id)
+                    if item.status != "RECOVERED"
+                }
+                available_spots = [
+                    spot for spot in MISPLACED_DROP_SPOTS if spot[0] not in occupied_zones
+                ]
+                zone_id, zone_label, drop_pos = rng.choice(
+                    available_spots if available_spots else MISPLACED_DROP_SPOTS
+                )
                 drop_id = f"drop-{uuid4().hex[:10]}"
                 misplaced_event = StoreEventPayload(
                     event_id=f"sim-misplaced-{drop_id}",

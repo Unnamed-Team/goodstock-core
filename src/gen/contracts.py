@@ -135,6 +135,7 @@ class ProductSpec(BaseModel):
         description="list:ProductSpec.sku_id; fallback_substitutes",
     )
     image_slug: str = Field(description="slug:asset_identifier")
+    image_url: str = Field(default="", description="uri:product_image_url")
 
 
 class CausalLink(BaseModel):

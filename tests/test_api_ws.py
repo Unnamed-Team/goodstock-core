@@ -16,6 +16,7 @@ from src.domain.schemas import (
 )
 from src.gen.contracts import (
     ABMetrics,
+    CatalogContract,
     CheckoutResponse,
     ProductSpec,
     ReconciliationAlert,
@@ -581,3 +582,77 @@ def test_shelf_removal_and_return_idempotent_roundtrip(
         assert ret_dup.json()["deduplicated"] is True
         assert ret_dup.json()["state"]["observed_shelf_stock"] == initial_shelf
         assert ret_dup.json()["state"]["pending_removals"] == initial_pending
+
+
+def test_catalog_endpoint_and_product_image_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    db_path = tmp_path / "catalog_persist.db"
+    app = create_app(db_path=db_path, contracts_dir=CONTRACTS_DIR)
+
+    with TestClient(app) as client:
+        catalog_resp = client.get("/api/catalog")
+        assert catalog_resp.status_code == 200
+        catalog = CatalogContract.model_validate(catalog_resp.json())
+        assert catalog.store_name == "Cuadra"
+        assert len(catalog.products) == 16
+        assert len(catalog.causal_links) > 0
+        for product in catalog.products:
+            assert product.image_url == f"/products/{product.image_slug}.webp"
+
+        new_image_url = "https://cdn.cuadra.cl/pan-completo-custom.webp"
+        update_resp = client.put(
+            "/api/products/SKU-PAN-COMPLETO/image",
+            json={"image_url": new_image_url},
+        )
+        assert update_resp.status_code == 200
+        updated_product = ProductSpec.model_validate(update_resp.json())
+        assert updated_product.sku_id == "SKU-PAN-COMPLETO"
+        assert updated_product.image_url == new_image_url
+
+        missing_resp = client.put(
+            "/api/products/SKU-UNKNOWN-999/image",
+            json={"image_url": new_image_url},
+        )
+        assert missing_resp.status_code == 404
+        assert missing_resp.json()["error_code"] == "SKU_NOT_FOUND"
+
+        blank_resp = client.put(
+            "/api/products/SKU-PAN-COMPLETO/image",
+            json={"image_url": "   "},
+        )
+        assert blank_resp.status_code == 422
+        assert blank_resp.json()["error_code"] == "INVALID_STATE_TRANSITION"
+
+        products_after = [
+            ProductSpec.model_validate(item)
+            for item in client.get("/api/products").json()
+        ]
+        assert next(p for p in products_after if p.sku_id == "SKU-PAN-COMPLETO").image_url == (
+            new_image_url
+        )
+
+        catalog_after = CatalogContract.model_validate(client.get("/api/catalog").json())
+        assert next(
+            p for p in catalog_after.products if p.sku_id == "SKU-PAN-COMPLETO"
+        ).image_url == new_image_url
+
+    restarted_app = create_app(db_path=db_path, contracts_dir=CONTRACTS_DIR)
+    with TestClient(restarted_app) as restarted_client:
+        restarted_products = [
+            ProductSpec.model_validate(item)
+            for item in restarted_client.get("/api/products").json()
+        ]
+        assert next(
+            p for p in restarted_products if p.sku_id == "SKU-PAN-COMPLETO"
+        ).image_url == new_image_url
+
+        restarted_catalog = CatalogContract.model_validate(
+            restarted_client.get("/api/catalog").json()
+        )
+        assert next(
+            p for p in restarted_catalog.products if p.sku_id == "SKU-PAN-COMPLETO"
+        ).image_url == new_image_url

@@ -183,3 +183,12 @@ class UpdateSessionRequest(BaseModel):
     role: OperatorRole = Field(description="enum:OperatorRole")
     store_name: str = Field(min_length=1, max_length=64, description="str:store_branch_label")
     active: bool = Field(default=True, description="bool:session_active")
+
+
+class UpdateProductImageRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:update_product_image_payload"},
+    )
+
+    image_url: str = Field(min_length=1, max_length=2048, description="uri:product_image_url")

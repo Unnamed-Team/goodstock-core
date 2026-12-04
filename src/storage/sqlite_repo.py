@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import time
 from collections.abc import Callable
@@ -6,7 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
-from src.domain.exceptions import AlertNotFoundError, ScenarioNotFoundError, SkuNotFoundError
+from src.domain.exceptions import (
+    AlertNotFoundError,
+    InvalidStateTransitionError,
+    ScenarioNotFoundError,
+    SkuNotFoundError,
+)
 from src.domain.schemas import (
     AcceptSubstituteResponse,
     EventIngestResponse,
@@ -86,6 +92,7 @@ class SqliteInventoryRepository:
         }
         self._session: OperatorSession = self._default_session()
         self._session_lock: asyncio.Lock = asyncio.Lock()
+        self._products_lock: asyncio.Lock = asyncio.Lock()
 
     def _default_settings(self, scenario_id: ScenarioId) -> StoreSettings:
         return StoreSettings(
@@ -153,6 +160,31 @@ class SqliteInventoryRepository:
         if product is None:
             raise SkuNotFoundError(sku_id)
         return product
+
+    @staticmethod
+    def _row_to_product_spec(row: sqlite3.Row) -> ProductSpec:
+        raw_subs: object = json.loads(str(row["substitute_sku_ids_json"]))
+        subs = [str(item) for item in raw_subs] if isinstance(raw_subs, list) else []
+        return ProductSpec.model_validate(
+            {
+                "sku_id": str(row["sku_id"]),
+                "name": str(row["name"]),
+                "brand": str(row["brand"]),
+                "category": str(row["category"]),
+                "price_clp": int(row["price_clp"]),
+                "unit_margin_clp": int(row["unit_margin_clp"]),
+                "shelf_capacity": int(row["shelf_capacity"]),
+                "initial_stock": int(row["initial_stock"]),
+                "bay_id": str(row["bay_id"]),
+                "aisle": str(row["aisle"]),
+                "aisle_distance_m": float(row["aisle_distance_m"]),
+                "restock_seconds": int(row["restock_seconds"]),
+                "hourly_velocity": float(row["hourly_velocity"]),
+                "substitute_sku_ids": subs,
+                "image_slug": str(row["image_slug"]),
+                "image_url": str(row["image_url"]),
+            }
+        )
 
     @staticmethod
     def _row_to_inventory_state(row: sqlite3.Row) -> SkuInventoryState:
@@ -341,6 +373,23 @@ class SqliteInventoryRepository:
         return self._row_to_metrics(row)
 
     def _load_all_into_ram(self, conn: sqlite3.Connection) -> None:
+        product_rows = conn.execute("SELECT * FROM products").fetchall()
+        loaded_products_by_sku = {
+            str(row["sku_id"]): self._row_to_product_spec(row)
+            for row in product_rows
+        }
+        ordered_products: dict[str, ProductSpec] = {}
+        for catalog_product in self._catalog.products:
+            loaded = loaded_products_by_sku.get(catalog_product.sku_id)
+            ordered_products[catalog_product.sku_id] = (
+                loaded if loaded is not None else catalog_product
+            )
+        for sku_id, loaded in loaded_products_by_sku.items():
+            if sku_id not in ordered_products:
+                ordered_products[sku_id] = loaded
+        self._products_by_sku = ordered_products
+        self._products = list(ordered_products.values())
+
         for scenario_id in SCENARIO_IDS:
             seq_row = conn.execute(
                 "SELECT seq FROM scenario_seq WHERE scenario_id = ?",
@@ -444,6 +493,261 @@ class SqliteInventoryRepository:
                 updated_at_ms=int(session_row["updated_at_ms"]),
             )
 
+    def _init_schema_sync(self, conn: sqlite3.Connection, now_ms: int) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS products ("
+            "sku_id TEXT PRIMARY KEY, "
+            "name TEXT NOT NULL, "
+            "brand TEXT NOT NULL, "
+            "category TEXT NOT NULL, "
+            "price_clp INTEGER NOT NULL, "
+            "unit_margin_clp INTEGER NOT NULL, "
+            "shelf_capacity INTEGER NOT NULL, "
+            "initial_stock INTEGER NOT NULL, "
+            "bay_id TEXT NOT NULL, "
+            "aisle TEXT NOT NULL, "
+            "aisle_distance_m REAL NOT NULL, "
+            "restock_seconds INTEGER NOT NULL, "
+            "hourly_velocity REAL NOT NULL, "
+            "substitute_sku_ids_json TEXT NOT NULL, "
+            "image_slug TEXT NOT NULL, "
+            "image_url TEXT NOT NULL, "
+            "updated_at_ms INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS scenario_seq ("
+            "scenario_id TEXT PRIMARY KEY, "
+            "seq INTEGER NOT NULL DEFAULT 0"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS inventory_state ("
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "erp_stock INTEGER NOT NULL CHECK (erp_stock >= 0), "
+            "accounting_stock INTEGER NOT NULL CHECK (accounting_stock >= 0), "
+            "observed_shelf_stock INTEGER NOT NULL CHECK (observed_shelf_stock >= 0), "
+            "pending_removals INTEGER NOT NULL CHECK (pending_removals >= 0), "
+            "backroom_stock INTEGER NOT NULL DEFAULT 0 CHECK (backroom_stock >= 0), "
+            "active_reservations INTEGER NOT NULL CHECK (active_reservations >= 0), "
+            "available_online INTEGER NOT NULL CHECK (available_online >= 0), "
+            "estimated_cart_stock REAL NOT NULL DEFAULT 0.0, "
+            "stockout_probability REAL NOT NULL DEFAULT 0.0, "
+            "updated_at_ms INTEGER NOT NULL, "
+            "PRIMARY KEY (scenario_id, sku_id)"
+            ")"
+        )
+        inv_columns = {
+            str(col["name"])
+            for col in conn.execute("PRAGMA table_info(inventory_state)").fetchall()
+        }
+        if "backroom_stock" not in inv_columns:
+            conn.execute(
+                "ALTER TABLE inventory_state "
+                "ADD COLUMN backroom_stock INTEGER NOT NULL DEFAULT 0"
+            )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS processed_events ("
+            "event_id TEXT PRIMARY KEY, "
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "event_type TEXT NOT NULL, "
+            "quantity INTEGER NOT NULL, "
+            "response_json TEXT NOT NULL, "
+            "created_at_ms INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pending_removal_lots ("
+            "lot_id TEXT PRIMARY KEY, "
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "remaining_qty INTEGER NOT NULL CHECK (remaining_qty >= 0), "
+            "confidence REAL NOT NULL, "
+            "created_at_ms INTEGER NOT NULL, "
+            "expires_at_ms INTEGER NOT NULL, "
+            "alerted INTEGER NOT NULL DEFAULT 0"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS alerts ("
+            "alert_id TEXT PRIMARY KEY, "
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "product_name TEXT NOT NULL, "
+            "bay_id TEXT NOT NULL, "
+            "alert_kind TEXT NOT NULL, "
+            "status TEXT NOT NULL, "
+            "quantity INTEGER NOT NULL, "
+            "confidence REAL NOT NULL, "
+            "message TEXT NOT NULL, "
+            "created_at_ms INTEGER NOT NULL, "
+            "resolved_at_ms INTEGER, "
+            "resolution_note TEXT"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ab_metrics ("
+            "scenario_id TEXT PRIMARY KEY, "
+            "erp_blind_stockouts INTEGER NOT NULL DEFAULT 0, "
+            "erp_lost_revenue_clp INTEGER NOT NULL DEFAULT 0, "
+            "goodstock_rescued_sales INTEGER NOT NULL DEFAULT 0, "
+            "goodstock_rescued_revenue_clp INTEGER NOT NULL DEFAULT 0, "
+            "prevented_online_oversells INTEGER NOT NULL DEFAULT 0, "
+            "completed_restocks INTEGER NOT NULL DEFAULT 0, "
+            "engine_latency_ms REAL NOT NULL DEFAULT 0.0"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS restock_assignments ("
+            "scenario_id TEXT NOT NULL, "
+            "sku_id TEXT NOT NULL, "
+            "status TEXT NOT NULL, "
+            "dispatched_at_ms INTEGER, "
+            "PRIMARY KEY (scenario_id, sku_id)"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS store_settings ("
+            "scenario_id TEXT PRIMARY KEY, "
+            "reconciliation_window_seconds INTEGER NOT NULL, "
+            "low_confidence_threshold REAL NOT NULL, "
+            "shopper_sim_enabled INTEGER NOT NULL DEFAULT 0, "
+            "updated_at_ms INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS metrics_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "scenario_id TEXT NOT NULL, "
+            "seq INTEGER NOT NULL, "
+            "ts_ms INTEGER NOT NULL, "
+            "erp_blind_stockouts INTEGER NOT NULL, "
+            "erp_lost_revenue_clp INTEGER NOT NULL, "
+            "goodstock_rescued_revenue_clp INTEGER NOT NULL, "
+            "completed_restocks INTEGER NOT NULL, "
+            "total_cbar_clp INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS operator_sessions ("
+            "session_id TEXT PRIMARY KEY, "
+            "operator_name TEXT NOT NULL, "
+            "role TEXT NOT NULL, "
+            "store_name TEXT NOT NULL, "
+            "active INTEGER NOT NULL DEFAULT 1, "
+            "updated_at_ms INTEGER NOT NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_metrics_history_scenario_id "
+            "ON metrics_history (scenario_id, id DESC)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO operator_sessions ("
+            "session_id, operator_name, role, store_name, active, updated_at_ms"
+            ") VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "default",
+                "Operador Turno",
+                "SUPERVISOR",
+                self._catalog.store_name,
+                1,
+                now_ms,
+            ),
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_lots_fifo "
+            "ON pending_removal_lots (scenario_id, sku_id, created_at_ms)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_scenario_created "
+            "ON alerts (scenario_id, created_at_ms DESC)"
+        )
+
+        for product in self._catalog.products:
+            resolved_image_url = product.image_url or f"/products/{product.image_slug}.webp"
+            conn.execute(
+                (
+                    "INSERT OR IGNORE INTO products ("
+                    "sku_id, name, brand, category, price_clp, unit_margin_clp, "
+                    "shelf_capacity, initial_stock, bay_id, aisle, aisle_distance_m, "
+                    "restock_seconds, hourly_velocity, substitute_sku_ids_json, "
+                    "image_slug, image_url, updated_at_ms"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    product.sku_id,
+                    product.name,
+                    product.brand,
+                    product.category,
+                    product.price_clp,
+                    product.unit_margin_clp,
+                    product.shelf_capacity,
+                    product.initial_stock,
+                    product.bay_id,
+                    product.aisle,
+                    product.aisle_distance_m,
+                    product.restock_seconds,
+                    product.hourly_velocity,
+                    json.dumps(product.substitute_sku_ids),
+                    product.image_slug,
+                    resolved_image_url,
+                    now_ms,
+                ),
+            )
+
+        for scenario_id in SCENARIO_IDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO scenario_seq (scenario_id, seq) VALUES (?, 0)",
+                (scenario_id,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO ab_metrics (scenario_id) VALUES (?)",
+                (scenario_id,),
+            )
+            default_settings = self._default_settings(scenario_id)
+            conn.execute(
+                "INSERT OR IGNORE INTO store_settings ("
+                "scenario_id, reconciliation_window_seconds, "
+                "low_confidence_threshold, shopper_sim_enabled, updated_at_ms"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (
+                    scenario_id,
+                    default_settings.reconciliation_window_seconds,
+                    default_settings.low_confidence_threshold,
+                    int(default_settings.shopper_sim_enabled),
+                    now_ms,
+                ),
+            )
+            for product in self._products:
+                initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
+                conn.execute(
+                    (
+                        "INSERT OR IGNORE INTO inventory_state ("
+                        "scenario_id, sku_id, erp_stock, accounting_stock, "
+                        "observed_shelf_stock, pending_removals, backroom_stock, "
+                        "active_reservations, available_online, estimated_cart_stock, "
+                        "stockout_probability, updated_at_ms"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        initial_state.scenario_id,
+                        initial_state.sku_id,
+                        initial_state.erp_stock,
+                        initial_state.accounting_stock,
+                        initial_state.observed_shelf_stock,
+                        initial_state.pending_removals,
+                        initial_state.backroom_stock,
+                        initial_state.active_reservations,
+                        initial_state.available_online,
+                        initial_state.estimated_cart_stock,
+                        initial_state.stockout_probability,
+                        initial_state.updated_at_ms,
+                    ),
+                )
+
     async def initialize(self) -> None:
         if self._db_target != ":memory:" and not self._db_target.startswith("file:"):
             Path(self._db_target).parent.mkdir(parents=True, exist_ok=True)
@@ -463,206 +767,7 @@ class SqliteInventoryRepository:
             now_ms = int(time.time() * 1000)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS scenario_seq ("
-                    "scenario_id TEXT PRIMARY KEY, "
-                    "seq INTEGER NOT NULL DEFAULT 0"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS inventory_state ("
-                    "scenario_id TEXT NOT NULL, "
-                    "sku_id TEXT NOT NULL, "
-                    "erp_stock INTEGER NOT NULL CHECK (erp_stock >= 0), "
-                    "accounting_stock INTEGER NOT NULL CHECK (accounting_stock >= 0), "
-                    "observed_shelf_stock INTEGER NOT NULL CHECK (observed_shelf_stock >= 0), "
-                    "pending_removals INTEGER NOT NULL CHECK (pending_removals >= 0), "
-                    "backroom_stock INTEGER NOT NULL DEFAULT 0 CHECK (backroom_stock >= 0), "
-                    "active_reservations INTEGER NOT NULL CHECK (active_reservations >= 0), "
-                    "available_online INTEGER NOT NULL CHECK (available_online >= 0), "
-                    "estimated_cart_stock REAL NOT NULL DEFAULT 0.0, "
-                    "stockout_probability REAL NOT NULL DEFAULT 0.0, "
-                    "updated_at_ms INTEGER NOT NULL, "
-                    "PRIMARY KEY (scenario_id, sku_id)"
-                    ")"
-                )
-                inv_columns = {
-                    str(col["name"])
-                    for col in conn.execute("PRAGMA table_info(inventory_state)").fetchall()
-                }
-                if "backroom_stock" not in inv_columns:
-                    conn.execute(
-                        "ALTER TABLE inventory_state "
-                        "ADD COLUMN backroom_stock INTEGER NOT NULL DEFAULT 0"
-                    )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS processed_events ("
-                    "event_id TEXT PRIMARY KEY, "
-                    "scenario_id TEXT NOT NULL, "
-                    "sku_id TEXT NOT NULL, "
-                    "event_type TEXT NOT NULL, "
-                    "quantity INTEGER NOT NULL, "
-                    "response_json TEXT NOT NULL, "
-                    "created_at_ms INTEGER NOT NULL"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS pending_removal_lots ("
-                    "lot_id TEXT PRIMARY KEY, "
-                    "scenario_id TEXT NOT NULL, "
-                    "sku_id TEXT NOT NULL, "
-                    "remaining_qty INTEGER NOT NULL CHECK (remaining_qty >= 0), "
-                    "confidence REAL NOT NULL, "
-                    "created_at_ms INTEGER NOT NULL, "
-                    "expires_at_ms INTEGER NOT NULL, "
-                    "alerted INTEGER NOT NULL DEFAULT 0"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS alerts ("
-                    "alert_id TEXT PRIMARY KEY, "
-                    "scenario_id TEXT NOT NULL, "
-                    "sku_id TEXT NOT NULL, "
-                    "product_name TEXT NOT NULL, "
-                    "bay_id TEXT NOT NULL, "
-                    "alert_kind TEXT NOT NULL, "
-                    "status TEXT NOT NULL, "
-                    "quantity INTEGER NOT NULL, "
-                    "confidence REAL NOT NULL, "
-                    "message TEXT NOT NULL, "
-                    "created_at_ms INTEGER NOT NULL, "
-                    "resolved_at_ms INTEGER, "
-                    "resolution_note TEXT"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS ab_metrics ("
-                    "scenario_id TEXT PRIMARY KEY, "
-                    "erp_blind_stockouts INTEGER NOT NULL DEFAULT 0, "
-                    "erp_lost_revenue_clp INTEGER NOT NULL DEFAULT 0, "
-                    "goodstock_rescued_sales INTEGER NOT NULL DEFAULT 0, "
-                    "goodstock_rescued_revenue_clp INTEGER NOT NULL DEFAULT 0, "
-                    "prevented_online_oversells INTEGER NOT NULL DEFAULT 0, "
-                    "completed_restocks INTEGER NOT NULL DEFAULT 0, "
-                    "engine_latency_ms REAL NOT NULL DEFAULT 0.0"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS restock_assignments ("
-                    "scenario_id TEXT NOT NULL, "
-                    "sku_id TEXT NOT NULL, "
-                    "status TEXT NOT NULL, "
-                    "dispatched_at_ms INTEGER, "
-                    "PRIMARY KEY (scenario_id, sku_id)"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS store_settings ("
-                    "scenario_id TEXT PRIMARY KEY, "
-                    "reconciliation_window_seconds INTEGER NOT NULL, "
-                    "low_confidence_threshold REAL NOT NULL, "
-                    "shopper_sim_enabled INTEGER NOT NULL DEFAULT 0, "
-                    "updated_at_ms INTEGER NOT NULL"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS metrics_history ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                    "scenario_id TEXT NOT NULL, "
-                    "seq INTEGER NOT NULL, "
-                    "ts_ms INTEGER NOT NULL, "
-                    "erp_blind_stockouts INTEGER NOT NULL, "
-                    "erp_lost_revenue_clp INTEGER NOT NULL, "
-                    "goodstock_rescued_revenue_clp INTEGER NOT NULL, "
-                    "completed_restocks INTEGER NOT NULL, "
-                    "total_cbar_clp INTEGER NOT NULL"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS operator_sessions ("
-                    "session_id TEXT PRIMARY KEY, "
-                    "operator_name TEXT NOT NULL, "
-                    "role TEXT NOT NULL, "
-                    "store_name TEXT NOT NULL, "
-                    "active INTEGER NOT NULL DEFAULT 1, "
-                    "updated_at_ms INTEGER NOT NULL"
-                    ")"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_metrics_history_scenario_id "
-                    "ON metrics_history (scenario_id, id DESC)"
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO operator_sessions ("
-                    "session_id, operator_name, role, store_name, active, updated_at_ms"
-                    ") VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        "default",
-                        "Operador Turno",
-                        "SUPERVISOR",
-                        self._catalog.store_name,
-                        1,
-                        now_ms,
-                    ),
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_pending_lots_fifo "
-                    "ON pending_removal_lots (scenario_id, sku_id, created_at_ms)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_alerts_scenario_created "
-                    "ON alerts (scenario_id, created_at_ms DESC)"
-                )
-
-                for scenario_id in SCENARIO_IDS:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO scenario_seq (scenario_id, seq) VALUES (?, 0)",
-                        (scenario_id,),
-                    )
-                    conn.execute(
-                        "INSERT OR IGNORE INTO ab_metrics (scenario_id) VALUES (?)",
-                        (scenario_id,),
-                    )
-                    default_settings = self._default_settings(scenario_id)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO store_settings ("
-                        "scenario_id, reconciliation_window_seconds, "
-                        "low_confidence_threshold, shopper_sim_enabled, updated_at_ms"
-                        ") VALUES (?, ?, ?, ?, ?)",
-                        (
-                            scenario_id,
-                            default_settings.reconciliation_window_seconds,
-                            default_settings.low_confidence_threshold,
-                            int(default_settings.shopper_sim_enabled),
-                            now_ms,
-                        ),
-                    )
-                    for product in self._products:
-                        initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
-                        conn.execute(
-                            (
-                                "INSERT OR IGNORE INTO inventory_state ("
-                                "scenario_id, sku_id, erp_stock, accounting_stock, "
-                                "observed_shelf_stock, pending_removals, backroom_stock, "
-                                "active_reservations, available_online, estimated_cart_stock, "
-                                "stockout_probability, updated_at_ms"
-                                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                            ),
-                            (
-                                initial_state.scenario_id,
-                                initial_state.sku_id,
-                                initial_state.erp_stock,
-                                initial_state.accounting_stock,
-                                initial_state.observed_shelf_stock,
-                                initial_state.pending_removals,
-                                initial_state.backroom_stock,
-                                initial_state.active_reservations,
-                                initial_state.available_online,
-                                initial_state.estimated_cart_stock,
-                                initial_state.stockout_probability,
-                                initial_state.updated_at_ms,
-                            ),
-                        )
+                self._init_schema_sync(conn, now_ms)
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -687,7 +792,41 @@ class SqliteInventoryRepository:
             self._executor.shutdown(wait=True)
 
     def get_products(self) -> list[ProductSpec]:
-        return list(self._products)
+        return list(self._products_by_sku.values())
+
+    async def list_products(self) -> list[ProductSpec]:
+        async with self._products_lock:
+            return list(self._products_by_sku.values())
+
+    async def update_product_image(
+        self,
+        sku_id: str,
+        image_url: str,
+        now_ms: int | None = None,
+    ) -> ProductSpec:
+        cleaned_url = image_url.strip()
+        if not cleaned_url or len(cleaned_url) > 2048:
+            raise InvalidStateTransitionError(
+                "La URL de imagen debe tener entre 1 y 2048 caracteres.",
+                details={"sku_id": sku_id},
+            )
+        ts = self._resolve_now_ms(now_ms)
+        async with self._products_lock:
+            existing = self._require_product(sku_id)
+            updated = existing.model_copy(update={"image_url": cleaned_url})
+
+            def _tx(conn: sqlite3.Connection) -> None:
+                cursor = conn.execute(
+                    "UPDATE products SET image_url = ?, updated_at_ms = ? WHERE sku_id = ?",
+                    (cleaned_url, ts, sku_id),
+                )
+                if cursor.rowcount == 0:
+                    raise SkuNotFoundError(sku_id)
+
+            await self._run_db(_tx)
+            self._products_by_sku[sku_id] = updated
+            self._products = list(self._products_by_sku.values())
+            return updated
 
     def get_inventory(self, scenario_id: ScenarioId) -> list[SkuInventoryState]:
         self._require_scenario(scenario_id)

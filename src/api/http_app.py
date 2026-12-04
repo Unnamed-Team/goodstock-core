@@ -31,6 +31,7 @@ from src.domain.schemas import (
     RushSimulationResponse,
     ScenarioResetResponse,
     StoreSettings,
+    UpdateProductImageRequest,
     UpdateSessionRequest,
     UpdateStoreSettingsRequest,
 )
@@ -534,6 +535,16 @@ def create_app(
             "description": "error_code:INVALID_STATE_TRANSITION|VALIDATION_ERROR",
         },
     }
+    product_image_err_resps: dict[int | str, dict[str, Any]] = {
+        404: {
+            "model": ApiErrorResponse,
+            "description": "error_code:SKU_NOT_FOUND",
+        },
+        422: {
+            "model": ApiErrorResponse,
+            "description": "error_code:INVALID_STATE_TRANSITION|VALIDATION_ERROR",
+        },
+    }
 
     ScenarioQuery = Annotated[
         ScenarioId,
@@ -596,11 +607,40 @@ def create_app(
         tags=["inventory"],
         operation_id="list_products",
         summary="list_catalog_products",
-        description="read_only; returns static ProductSpec catalog entries",
+        description="read_only; returns persisted ProductSpec catalog entries",
     )
     async def get_products(scenario_id: ScenarioQuery = "sim_lider") -> list[ProductSpec]:
         _ = scenario_id
-        return runtime.repo.get_products()
+        return await runtime.repo.list_products()
+
+    @app.get(
+        "/api/catalog",
+        response_model=CatalogContract,
+        tags=["inventory"],
+        operation_id="get_store_catalog",
+        summary="get_store_catalog",
+        description="read_only; returns store metadata, causal_links, and persisted products",
+    )
+    async def get_catalog() -> CatalogContract:
+        products = await runtime.repo.list_products()
+        return runtime.catalog.model_copy(update={"products": products})
+
+    @app.put(
+        "/api/products/{sku_id}/image",
+        response_model=ProductSpec,
+        tags=["inventory"],
+        operation_id="update_product_image",
+        summary="update_product_image",
+        description="mutates:sqlite+ram; updates persisted ProductSpec.image_url for sku_id",
+        responses=product_image_err_resps,
+    )
+    async def put_product_image(
+        sku_id: SkuPath,
+        payload: UpdateProductImageRequest,
+    ) -> ProductSpec:
+        updated = await runtime.repo.update_product_image(sku_id, payload.image_url)
+        runtime.products_by_sku[sku_id] = updated
+        return updated
 
     @app.get(
         "/api/inventory",
@@ -1160,6 +1200,11 @@ def create_app(
 
         @app.get("/tienda", include_in_schema=False)
         async def serve_spa_tienda() -> Response:
+            return FileResponse(index_file)
+
+        @app.get("/tienda/{subpath:path}", include_in_schema=False)
+        async def serve_spa_tienda_subpath(subpath: str) -> Response:
+            _ = subpath
             return FileResponse(index_file)
 
         @app.get("/{full_path:path}", include_in_schema=False)

@@ -30,14 +30,21 @@ class TransitionOutcome(BaseModel):
     prevented_oversell_delta: int = 0
 
 
+DEFAULT_ONLINE_SAFETY_BUFFER = 2
+
+
 def compute_available_online(
     accounting_stock: int,
     observed_shelf_stock: int,
     pending_removals: int,
     active_reservations: int,
+    backroom_stock: int = 0,
+    safety_buffer: int = DEFAULT_ONLINE_SAFETY_BUFFER,
 ) -> int:
-    effective_physical = min(observed_shelf_stock, max(0, accounting_stock - pending_removals))
-    return max(0, effective_physical - active_reservations)
+    effective_shelf = min(observed_shelf_stock, max(0, accounting_stock - pending_removals))
+    total_free_physical = effective_shelf + max(0, backroom_stock)
+    applied_buffer = safety_buffer if total_free_physical > safety_buffer else 0
+    return max(0, total_free_physical - active_reservations - applied_buffer)
 
 
 def _resolve_stockout_probability(
@@ -65,6 +72,7 @@ def build_initial_inventory_state(
         observed_shelf_stock=initial_shelf,
         pending_removals=0,
         active_reservations=0,
+        backroom_stock=initial_backroom,
     )
     return SkuInventoryState(
         scenario_id=scenario_id,
@@ -195,9 +203,12 @@ def apply_store_event(
                     },
                 )
             next_reservations = current.active_reservations - qty
-            next_accounting = max(0, current.accounting_stock - qty)
-            next_erp = max(0, current.erp_stock - qty)
-            next_observed = max(0, current.observed_shelf_stock - qty)
+            from_backroom = min(qty, current.backroom_stock)
+            from_shelf = qty - from_backroom
+            next_backroom = current.backroom_stock - from_backroom
+            next_accounting = max(0, current.accounting_stock - from_shelf)
+            next_erp = max(0, current.erp_stock - from_shelf)
+            next_observed = max(0, current.observed_shelf_stock - from_shelf)
 
         case "ORDER_CANCELLED":
             if current.active_reservations < qty:
@@ -255,6 +266,7 @@ def apply_store_event(
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
         active_reservations=next_reservations,
+        backroom_stock=next_backroom,
     )
     next_state = SkuInventoryState(
         scenario_id=current.scenario_id,
@@ -354,6 +366,7 @@ def apply_human_alert_resolution(
         observed_shelf_stock=next_observed,
         pending_removals=next_pending,
         active_reservations=current.active_reservations,
+        backroom_stock=current.backroom_stock,
     )
     next_state = SkuInventoryState(
         scenario_id=current.scenario_id,

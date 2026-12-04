@@ -19,7 +19,7 @@ async def test_20_concurrent_checkout_reservations_for_last_unit(
             event_id="evt-deplete-to-one",
             scenario_id="sim_lider",
             sku_id=sku_id,
-            event_type="POS_SALE",
+            event_type="ORDER_RESERVED",
             quantity=deplete_qty,
             confidence=1.0,
             timestamp_ms=1_000_000,
@@ -50,7 +50,7 @@ async def test_20_concurrent_checkout_reservations_for_last_unit(
 
     final_state = repo.get_inventory_map("sim_lider")[sku_id]
     assert final_state.available_online == 0
-    assert final_state.active_reservations == 1
+    assert final_state.active_reservations == deplete_qty + 1
     assert final_state.available_online >= 0
     assert final_state.accounting_stock >= 0
     assert final_state.observed_shelf_stock >= 0

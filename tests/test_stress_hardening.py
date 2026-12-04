@@ -39,10 +39,9 @@ async def test_50_concurrent_checkouts_strict_no_oversell(
             event_id="evt-stress-deplete-to-5",
             scenario_id="sim_lider",
             sku_id=sku_id,
-            event_type="SHELF_REMOVAL",
+            event_type="ORDER_RESERVED",
             quantity=deplete_qty,
-            confidence=0.96,
-            camera_id="CAM-PASILLO-01",
+            confidence=1.0,
             timestamp_ms=1_000_000,
         ),
         now_ms=1_000_000,
@@ -73,7 +72,7 @@ async def test_50_concurrent_checkouts_strict_no_oversell(
 
     final_state = repo.get_inventory_map("sim_lider")[sku_id]
     assert final_state.available_online == 0
-    assert final_state.active_reservations == 5
+    assert final_state.active_reservations == deplete_qty + 5
     assert final_state.accounting_stock == accounting_before
     assert final_state.observed_shelf_stock >= 0
     assert final_state.accounting_stock >= 0
@@ -115,10 +114,9 @@ async def test_50_concurrent_http_checkouts_with_rescue_offers(
                 "event_id": f"http-stress-deplete-{uuid4().hex[:8]}",
                 "scenario_id": "sim_lider",
                 "sku_id": "SKU-PAN-COMPLETO",
-                "event_type": "SHELF_REMOVAL",
+                "event_type": "ORDER_RESERVED",
                 "quantity": deplete_qty,
-                "confidence": 0.96,
-                "camera_id": "CAM-PASILLO-01",
+                "confidence": 1.0,
                 "timestamp_ms": int(time.time() * 1000),
             },
         )
@@ -356,7 +354,7 @@ def test_clean_scenario_reset_under_load_preserves_live_camera(
             assert state.observed_shelf_stock == spec.initial_stock
             assert state.accounting_stock == spec.initial_stock
             assert state.erp_stock == spec.initial_stock
-            assert state.available_online == spec.initial_stock
+            assert state.available_online == spec.initial_stock + state.backroom_stock - 2
             assert state.pending_removals == 0
             assert state.active_reservations == 0
 
@@ -370,4 +368,4 @@ def test_clean_scenario_reset_under_load_preserves_live_camera(
         leche_live = live_after["SKU-LECHE-COLUN"]
         assert leche_live.observed_shelf_stock == expected_live_leche
         assert leche_live.pending_removals == 2
-        assert leche_live.available_online == expected_live_leche
+        assert leche_live.available_online == expected_live_leche + leche_live.backroom_stock - 2

@@ -41,6 +41,7 @@ def _build_initial_states(
     for product in catalog.products:
         custom = overrides.get(product.sku_id, {}) if overrides else {}
         observed = custom.get("observed_shelf_stock", product.initial_stock)
+        backroom = custom.get("backroom_stock", 0)
         pending = custom.get("pending_removals", 0)
         reservations = custom.get("active_reservations", 0)
         available = custom.get("available_online", max(0, observed - reservations))
@@ -54,6 +55,7 @@ def _build_initial_states(
                 accounting_stock=accounting,
                 observed_shelf_stock=observed,
                 pending_removals=pending,
+                backroom_stock=backroom,
                 active_reservations=reservations,
                 available_online=available,
                 estimated_cart_stock=0.0,
@@ -448,3 +450,22 @@ async def test_rescue_agent_hallucinated_out_of_stock_sku_falls_back() -> None:
     assert offer.source == "deterministic_ram"
     assert offer.substitute_sku_id == "SKU-PAN-MOLDE"
     assert inventory_by_sku[offer.substitute_sku_id].available_online > 0
+
+
+def test_backroom_covered_reservations_do_not_spike_shelf_stockout() -> None:
+    catalog = _load_catalog()
+    particle_filter = ParticleFilterEngine(catalog=catalog, n_particles=256, seed=42)
+    states = _build_initial_states(
+        catalog,
+        scenario_id="sim_lider",
+        overrides={
+            "SKU-PAN-COMPLETO": {
+                "observed_shelf_stock": 16,
+                "backroom_stock": 64,
+                "pending_removals": 0,
+                "active_reservations": 24,
+            }
+        },
+    )
+    estimates = particle_filter.estimate_batch("sim_lider", states)
+    assert estimates["SKU-PAN-COMPLETO"].stockout_probability < 0.25

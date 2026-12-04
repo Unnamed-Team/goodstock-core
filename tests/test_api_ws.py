@@ -203,17 +203,16 @@ def test_checkout_rescue_and_substitute_acceptance(
             item["sku_id"]: SkuInventoryState.model_validate(item)
             for item in client.get("/api/inventory", params={"scenario_id": "sim_lider"}).json()
         }
-        initial_pan_stock = inv_map["SKU-PAN-COMPLETO"].observed_shelf_stock
+        initial_pan_online = inv_map["SKU-PAN-COMPLETO"].available_online
         deplete_resp = client.post(
             "/api/events",
             json={
                 "event_id": f"deplete-pan-{uuid4().hex[:8]}",
                 "scenario_id": "sim_lider",
                 "sku_id": "SKU-PAN-COMPLETO",
-                "event_type": "SHELF_REMOVAL",
-                "quantity": initial_pan_stock,
-                "confidence": 0.96,
-                "camera_id": "CAM-PASILLO-01",
+                "event_type": "ORDER_RESERVED",
+                "quantity": initial_pan_online,
+                "confidence": 1.0,
                 "timestamp_ms": int(time.time() * 1000),
             },
         )

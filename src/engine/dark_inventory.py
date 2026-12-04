@@ -138,16 +138,19 @@ class ParticleFilterEngine:
         pending_list: list[float] = [0.0] * batch_size
         observed_list: list[float] = [0.0] * batch_size
         reserved_list: list[float] = [0.0] * batch_size
+        backroom_list: list[float] = [0.0] * batch_size
         sku_to_idx = self._sku_to_idx
         for idx, state in enumerate(states):
             sku_indices_list[idx] = sku_to_idx[state.sku_id]
             pending_list[idx] = float(state.pending_removals)
             observed_list[idx] = float(state.observed_shelf_stock)
             reserved_list[idx] = float(state.active_reservations)
+            backroom_list[idx] = float(state.backroom_stock)
         sku_indices = np.array(sku_indices_list, dtype=np.intp)
         pending = np.array(pending_list, dtype=np.float64)
         observed_shelf = np.array(observed_list, dtype=np.float64)
         active_reservations = np.array(reserved_list, dtype=np.float64)
+        backroom_stock = np.array(backroom_list, dtype=np.float64)
 
         velocities = self._hourly_velocities[sku_indices]
         capacities = self._shelf_capacities[sku_indices]
@@ -237,6 +240,7 @@ class ParticleFilterEngine:
             pending=pending,
             observed_shelf=observed_shelf,
             active_reservations=active_reservations,
+            backroom_stock=backroom_stock,
             horizon_minutes=horizon_minutes,
         )
 
@@ -316,9 +320,11 @@ class ParticleFilterEngine:
         pending: NDArray[np.float64],
         observed_shelf: NDArray[np.float64],
         active_reservations: NDArray[np.float64],
+        backroom_stock: NDArray[np.float64],
         horizon_minutes: float,
     ) -> NDArray[np.float64]:
-        effective_free_shelf = np.maximum(0.0, observed_shelf - active_reservations)
+        shelf_reservations = np.maximum(0.0, active_reservations - backroom_stock)
+        effective_free_shelf = np.maximum(0.0, observed_shelf - shelf_reservations)
         if horizon_minutes <= 0.0:
             return np.asarray(
                 np.where(effective_free_shelf <= 0.0, 1.0, 0.0),

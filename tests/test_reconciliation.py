@@ -86,9 +86,10 @@ async def test_case2_no_double_discount_on_online_order(
         now_ms=1_010_000,
     )
     assert deliver_res.deduplicated is False
-    assert deliver_res.state.accounting_stock == initial.accounting_stock - 4
-    assert deliver_res.state.erp_stock == initial.erp_stock - 4
-    assert deliver_res.state.observed_shelf_stock == initial.observed_shelf_stock - 4
+    assert deliver_res.state.backroom_stock == initial.backroom_stock - 4
+    assert deliver_res.state.accounting_stock == initial.accounting_stock
+    assert deliver_res.state.erp_stock == initial.erp_stock
+    assert deliver_res.state.observed_shelf_stock == initial.observed_shelf_stock
     assert deliver_res.state.available_online == initial.available_online - 4
     assert deliver_res.state.active_reservations == 0
 

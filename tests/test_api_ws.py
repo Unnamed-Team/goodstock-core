@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import msgpack
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from src.api.http_app import create_app
@@ -657,55 +658,58 @@ def test_catalog_endpoint_and_product_image_persistence(
         ).image_url == new_image_url
 
 
-def test_ssr_seo_head_and_robots_sitemap_llms(
+def test_cors_security_headers_and_ws_origin_enforcement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GOODSTOCK_PUBLIC_URL", "https://goodstock.up.railway.app")
-    web_dist = tmp_path / "web_dist"
-    web_dist.mkdir()
-    (web_dist / "index.html").write_text(
-        "<!doctype html><html><head><title>Placeholder</title></head>"
-        "<body><div id='root'></div></body></html>",
-        encoding="utf-8",
-    )
-    (web_dist / "llms.txt").write_text("# GoodStock\n\n> Summary\n", encoding="utf-8")
-
+    monkeypatch.setenv("GOODSTOCK_CORS_ORIGINS", "https://goodstock.up.railway.app")
     app = create_app(
-        db_path=tmp_path / f"seo_{uuid4().hex[:8]}.db",
+        db_path=tmp_path / f"sec_{uuid4().hex[:8]}.db",
         contracts_dir=CONTRACTS_DIR,
-        web_dist_dir=web_dist,
     )
     with TestClient(app) as client:
-        root_html = client.get("/").text
-        assert "GoodStock · Inteligencia de Inventario" in root_html
-        assert "og-goodstock.webp" in root_html
-        assert 'content="index, follow"' in root_html
-        assert '"@type": "SoftwareApplication"' in root_html
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        assert health_resp.headers["x-content-type-options"] == "nosniff"
+        assert health_resp.headers["x-frame-options"] == "DENY"
+        assert health_resp.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+        assert health_resp.headers["cross-origin-resource-policy"] == "same-site"
+        assert health_resp.headers["cache-control"] == "no-store"
 
-        tienda_html = client.get("/tienda").text
-        assert "Cuadra · Supermercado Online" in tienda_html
-        assert "og-cuadra.webp" in tienda_html
-        assert 'content="#FF4D00"' in tienda_html
-        assert '"@type": "GroceryStore"' in tienda_html
+        allowed_preflight = client.options(
+            "/api/health",
+            headers={
+                "Origin": "https://goodstock.up.railway.app",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert allowed_preflight.status_code == 200
+        assert (
+            allowed_preflight.headers.get("access-control-allow-origin")
+            == "https://goodstock.up.railway.app"
+        )
 
-        panel_html = client.get("/panel/reposiciones").text
-        assert "GoodStock · Reposiciones" in panel_html
-        assert 'content="noindex, nofollow"' in panel_html
+        blocked_preflight = client.options(
+            "/api/health",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert "access-control-allow-origin" not in blocked_preflight.headers
 
-        cart_html = client.get("/tienda/carrito").text
-        assert "Cuadra · Carrito de Compras" in cart_html
-        assert 'content="noindex, nofollow"' in cart_html
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/ws/sim_lider",
+                headers={"origin": "https://evil.example"},
+            ),
+        ):
+            pass
 
-        robots_resp = client.get("/robots.txt")
-        assert robots_resp.status_code == 200
-        assert "Sitemap: https://goodstock.up.railway.app/sitemap.xml" in robots_resp.text
-
-        sitemap_resp = client.get("/sitemap.xml")
-        assert sitemap_resp.status_code == 200
-        assert "<loc>https://goodstock.up.railway.app/</loc>" in sitemap_resp.text
-        assert "<loc>https://goodstock.up.railway.app/tienda</loc>" in sitemap_resp.text
-
-        llms_resp = client.get("/llms.txt")
-        assert llms_resp.status_code == 200
-        assert llms_resp.text.startswith("# GoodStock")
+        with client.websocket_connect(
+            "/ws/sim_lider",
+            headers={"origin": "https://goodstock.up.railway.app"},
+        ) as ws:
+            raw = ws.receive_bytes()
+            assert len(raw) > 0

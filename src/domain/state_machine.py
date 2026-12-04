@@ -137,8 +137,8 @@ def apply_store_event(
         case "SHELF_REMOVAL":
             if current.observed_shelf_stock < qty:
                 raise InvalidStateTransitionError(
-                    f"Stock en góndola insuficiente para retiro de {product.sku_id}: "
-                    f"observado={current.observed_shelf_stock}, solicitado={qty}.",
+                    f"No hay suficientes unidades en góndola de {product.name}: "
+                    f"{current.observed_shelf_stock} disponibles, {qty} solicitadas.",
                     details={
                         "sku_id": current.sku_id,
                         "observed_shelf_stock": current.observed_shelf_stock,
@@ -155,9 +155,8 @@ def apply_store_event(
                     quantity=qty,
                     confidence=event.confidence,
                     message=(
-                        f"Detección visual con confianza reducida ({event.confidence:.0%}) "
-                        f"al registrar retiro de {qty} un. de {product.name} en góndola. "
-                        "Requiere verificación operativa."
+                        f"Retiro de {qty} un. de {product.name} con baja certeza visual "
+                        f"({event.confidence:.0%}). Requiere verificación en góndola."
                     ),
                 )
 
@@ -173,8 +172,8 @@ def apply_store_event(
         case "ITEM_MISPLACED":
             if effective_cart < qty:
                 raise InvalidStateTransitionError(
-                    f"Stock en carro insuficiente para abandono disperso de {product.sku_id}: "
-                    f"en_carro={effective_cart}, solicitado={qty}.",
+                    f"No hay suficientes unidades en carros de {product.name}: "
+                    f"{effective_cart} en carros, {qty} solicitadas.",
                     details={
                         "sku_id": current.sku_id,
                         "active_cart_qty": effective_cart,
@@ -188,8 +187,8 @@ def apply_store_event(
         case "MISPLACED_RECOVERED":
             if current.misplaced_qty < qty:
                 raise InvalidStateTransitionError(
-                    f"Stock disperso insuficiente para recuperación de {product.sku_id}: "
-                    f"disperso={current.misplaced_qty}, solicitado={qty}.",
+                    f"No hay suficientes unidades fuera de góndola de {product.name}: "
+                    f"{current.misplaced_qty} detectadas, {qty} solicitadas.",
                     details={
                         "sku_id": current.sku_id,
                         "misplaced_qty": current.misplaced_qty,
@@ -209,10 +208,9 @@ def apply_store_event(
             unmatched = qty - matched_pending
             if current.accounting_stock < qty or current.observed_shelf_stock < unmatched:
                 raise InvalidStateTransitionError(
-                    f"Stock insuficiente para venta POS de {product.sku_id}: "
-                    f"contable={current.accounting_stock}, "
-                    f"góndola={current.observed_shelf_stock}, "
-                    f"pendientes={effective_cart}, cantidad={qty}.",
+                    f"Stock insuficiente para registrar la venta en caja de {product.name}: "
+                    f"{current.accounting_stock} contables, "
+                    f"{current.observed_shelf_stock} en góndola.",
                     details={
                         "sku_id": current.sku_id,
                         "accounting_stock": current.accounting_stock,
@@ -239,8 +237,8 @@ def apply_store_event(
         case "ORDER_DELIVERED":
             if current.active_reservations < qty:
                 raise InvalidStateTransitionError(
-                    f"Reservas activas insuficientes para despacho de {product.sku_id}: "
-                    f"reservas={current.active_reservations}, solicitado={qty}.",
+                    f"No hay suficientes reservas activas para entregar {product.name}: "
+                    f"{current.active_reservations} reservadas, {qty} solicitadas.",
                     details={
                         "sku_id": current.sku_id,
                         "active_reservations": current.active_reservations,
@@ -258,8 +256,8 @@ def apply_store_event(
         case "ORDER_CANCELLED":
             if current.active_reservations < qty:
                 raise InvalidStateTransitionError(
-                    f"Reservas activas insuficientes para cancelación de {product.sku_id}: "
-                    f"reservas={current.active_reservations}, solicitado={qty}.",
+                    f"No hay suficientes reservas activas para cancelar {product.name}: "
+                    f"{current.active_reservations} reservadas, {qty} solicitadas.",
                     details={
                         "sku_id": current.sku_id,
                         "active_reservations": current.active_reservations,
@@ -288,9 +286,9 @@ def apply_store_event(
                 quantity=max(1, removed),
                 confidence=event.confidence,
                 message=(
-                    f"Divergencia de inventario detectada en {product.name}: "
-                    f"ERP registra {next_erp} un. mientras en góndola se observan "
-                    f"{next_observed} un. Requiere conciliación operativa."
+                    f"Diferencia de inventario en {product.name}: el registro contable "
+                    f"indica {next_erp} un., pero en góndola hay {next_observed} un. "
+                    "Requiere revisión."
                 ),
             )
             if next_observed == 0 and current.erp_stock > 0:
@@ -298,8 +296,7 @@ def apply_store_event(
 
         case "HUMAN_ADJUSTMENT":
             raise InvalidStateTransitionError(
-                "Los eventos HUMAN_ADJUSTMENT deben procesarse mediante "
-                "apply_human_alert_resolution.",
+                "Los ajustes manuales deben aprobarse desde la tarjeta de alertas.",
                 details={"sku_id": current.sku_id, "event_id": event.event_id},
             )
 
@@ -358,14 +355,12 @@ def apply_human_alert_resolution(
         )
     if alert.sku_id != current.sku_id or alert.sku_id != product.sku_id:
         raise InvalidStateTransitionError(
-            f"Discrepancia de SKU al resolver alerta {alert.alert_id}: "
-            f"estado={current.sku_id}, alerta={alert.sku_id}, producto={product.sku_id}.",
+            "El producto de la alerta no coincide con el seleccionado.",
             details={"state_sku_id": current.sku_id, "alert_sku_id": alert.sku_id},
         )
     if alert.scenario_id != current.scenario_id:
         raise InvalidStateTransitionError(
-            f"Discrepancia de escenario al resolver alerta {alert.alert_id}: "
-            f"estado={current.scenario_id}, alerta={alert.scenario_id}.",
+            "La alerta no pertenece a esta tienda.",
             details={
                 "state_scenario_id": current.scenario_id,
                 "alert_scenario_id": alert.scenario_id,
@@ -488,9 +483,8 @@ def build_expired_window_alert(
         quantity=safe_qty,
         confidence=safe_confidence,
         message=(
-            f"Ventana de conciliación expirada para {safe_qty} un. de {product.name} "
-            f"({product.bay_id}) sin registro en caja ni retorno a góndola. "
-            "Requiere revisión operativa."
+            f"Retiro de {safe_qty} un. de {product.name} ({product.bay_id}) sin compra "
+            "registrada en caja ni retorno a góndola tras el tiempo de espera."
         ),
         created_at_ms=now_ms,
         resolved_at_ms=None,

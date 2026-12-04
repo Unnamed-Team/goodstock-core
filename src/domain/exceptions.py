@@ -35,8 +35,8 @@ class InsufficientOnlineStockError(GoodStockDomainError):
             message
             if message is not None
             else (
-                f"Stock online insuficiente para {sku_id}: "
-                f"solicitado {requested}, disponible {available}."
+                f"No queda stock suficiente: solicitado {requested}, "
+                f"disponible {available}."
             )
         )
         super().__init__(
@@ -88,9 +88,9 @@ class SkuNotFoundError(GoodStockDomainError):
         elif is_free_text:
             resolved_message = sku_id
         elif sku_id:
-            resolved_message = f"SKU no encontrado: {sku_id}."
+            resolved_message = "No se encontró el producto solicitado."
         else:
-            resolved_message = "SKU no encontrado."
+            resolved_message = "No se encontró el producto solicitado."
         super().__init__(
             resolved_message,
             error_code="SKU_NOT_FOUND",
@@ -121,9 +121,9 @@ class AlertNotFoundError(GoodStockDomainError):
         elif is_free_text:
             resolved_message = alert_id
         elif alert_id:
-            resolved_message = f"Alerta no encontrada: {alert_id}."
+            resolved_message = "No se encontró la alerta solicitada."
         else:
-            resolved_message = "Alerta no encontrada."
+            resolved_message = "No se encontró la alerta solicitada."
         super().__init__(
             resolved_message,
             error_code="ALERT_NOT_FOUND",
@@ -154,9 +154,9 @@ class AlertAlreadyResolvedError(GoodStockDomainError):
         elif is_free_text:
             resolved_message = alert_id
         elif alert_id:
-            resolved_message = f"La alerta {alert_id} ya fue resuelta."
+            resolved_message = "Esta alerta ya fue resuelta."
         else:
-            resolved_message = "La alerta ya fue resuelta."
+            resolved_message = "Esta alerta ya fue resuelta."
         super().__init__(
             resolved_message,
             error_code="ALERT_ALREADY_RESOLVED",
@@ -187,9 +187,9 @@ class ScenarioNotFoundError(GoodStockDomainError):
         elif is_free_text:
             resolved_message = scenario_id
         elif scenario_id:
-            resolved_message = f"Escenario no encontrado: {scenario_id}."
+            resolved_message = "La tienda o vista solicitada no está disponible."
         else:
-            resolved_message = "Escenario no encontrado."
+            resolved_message = "La tienda o vista solicitada no está disponible."
         super().__init__(
             resolved_message,
             error_code="SCENARIO_NOT_FOUND",

@@ -11,16 +11,16 @@ This document establishes general coding standards, engineering rules, and contr
    - Write self-explanatory code using descriptive symbol names, clear structure, and explicit types instead.
 
 2. **No Direct Config File Edits for Dependencies**:
-   - Never edit dependency manifests or lockfiles manually to install or update packages.
-   - Always use the project's package manager CLI commands so versions and lockfiles remain consistent.
+   - Never edit `pyproject.toml` or `uv.lock` manually to install or update packages.
+   - Always use `uv` CLI commands (`uv add`, `uv add --dev`, `uv remove`) so versions and lockfiles remain consistent.
 
-3. **Strict Typing**:
-   - Prefer `type` aliases over `interface` declarations.
-   - Explicit return types are required on all route handlers, service methods, and helper functions.
-   - `any` is strictly prohibited; use `unknown` or proper generics instead.
+3. **Strict Modern Python Typing (Python 3.12+)**:
+   - Use built-in generics (`list[T]`, `dict[K, V]`), union syntax (`X | None`), and PEP 695 `type` aliases / generic syntax where appropriate.
+   - Explicit parameter and return type annotations are required on all route handlers, service methods, and helper functions (`mypy --strict` and `ty` clean).
+   - `typing.Any` is strictly prohibited; use `object`, `Protocol`, `TypedDict`, Pydantic `BaseModel`, or proper generics instead.
 
 4. **Input & Payload Validation**:
-   - Every incoming request (body, query parameters, and route parameters) must be validated at the API boundary using typed schemas or DTOs.
+   - Every incoming request (body, query parameters, and path parameters) must be validated at the API boundary using Pydantic v2 models (`BaseModel`) and typed FastAPI parameters.
 
 5. **Clean Layering & Error Handling**:
    - Keep HTTP routing/transport concerns strictly separated from business logic and data access.
@@ -44,4 +44,4 @@ This document establishes general coding standards, engineering rules, and contr
    - Every change, new feature, or bug fix must be developed in a dedicated branch (e.g., `feat/<name>`, `fix/<name>`) and submitted via a **Pull Request** for review before being merged into `main`. Direct pushes to `main` are prohibited.
 
 9. **Verification Before Committing**:
-   - Before committing or opening a Pull Request, run the full project formatter/linter, static typechecker, and automated test suite across the entire repository (never targeting only individual files) and verify all checks pass.
+   - Before committing or opening a Pull Request, run the full linter, static typecheckers, and test suite across the entire repository (`uv run ruff check src tests`, `uv run mypy --strict src`, `uv run ty check src`, `uv run pytest`) and verify all checks pass.

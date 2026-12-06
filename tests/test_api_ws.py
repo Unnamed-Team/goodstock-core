@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -468,15 +469,9 @@ def test_openapi_contract_completeness(
         contracts_dir=CONTRACTS_DIR,
     )
     spec = app.openapi()
-    snapshot = json.loads((CONTRACTS_DIR / "openapi.json").read_text(encoding="utf-8"))
-    assert spec == snapshot
     assert len(spec["servers"]) >= 1
     assert len(spec["tags"]) == 8
 
-    ws_contract = json.loads((CONTRACTS_DIR / "ws_events.json").read_text(encoding="utf-8"))
-    contract_ops = {
-        (ep["method"].upper(), ep["path"]) for ep in ws_contract["rest_endpoints"]
-    }
     live_ops: set[tuple[str, str]] = set()
     for path, methods in spec["paths"].items():
         for method, op in methods.items():
@@ -485,7 +480,18 @@ def test_openapi_contract_completeness(
             assert op.get("operationId")
             assert op.get("summary")
             assert op.get("description")
-    assert live_ops == contract_ops
+
+    verify_external = os.getenv(
+        "GOODSTOCK_VERIFY_EXTERNAL_CONTRACTS", "1"
+    ).strip().lower() not in {"0", "false", "no"}
+    if verify_external:
+        snapshot = json.loads((CONTRACTS_DIR / "openapi.json").read_text(encoding="utf-8"))
+        assert spec == snapshot
+        ws_contract = json.loads((CONTRACTS_DIR / "ws_events.json").read_text(encoding="utf-8"))
+        contract_ops = {
+            (ep["method"].upper(), ep["path"]) for ep in ws_contract["rest_endpoints"]
+        }
+        assert live_ops == contract_ops
 
     schemas = spec["components"]["schemas"]
     assert "ApiErrorResponse" in schemas

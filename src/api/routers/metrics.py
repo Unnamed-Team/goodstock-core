@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery
+from src.api.dependencies import RuntimeDep, ScenarioQuery, WorkspaceIdDep
 from src.domain.schemas import ApiErrorResponse, MetricsHistoryPoint
 from src.gen.contracts import ABMetrics
 
@@ -20,9 +20,11 @@ router = APIRouter()
 )
 async def get_metrics(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> ABMetrics:
-    return await runtime.repo.get_metrics(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_metrics(scenario_id, effective_ws)
 
 
 @router.get(
@@ -38,6 +40,8 @@ async def get_metrics(
 )
 async def get_metrics_history(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[MetricsHistoryPoint]:
-    return await runtime.repo.get_metrics_history(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_metrics_history(scenario_id, effective_ws)

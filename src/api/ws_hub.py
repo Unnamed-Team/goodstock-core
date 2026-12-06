@@ -4,31 +4,68 @@ import logging
 import msgpack
 from fastapi import WebSocket, WebSocketDisconnect
 
+from src.config import DEFAULT_WORKSPACE_ID
 from src.gen.contracts import ScenarioId, WsEnvelope
 
-SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
 logger = logging.getLogger(__name__)
 
 
 class MessagePackWsHub:
     def __init__(self) -> None:
-        self._connections: dict[ScenarioId, set[WebSocket]] = {
-            scenario_id: set() for scenario_id in SCENARIO_IDS
-        }
+        self._connections: dict[tuple[str, ScenarioId], set[WebSocket]] = {}
         self._lock: asyncio.Lock = asyncio.Lock()
 
-    async def connect(self, scenario_id: ScenarioId, websocket: WebSocket) -> None:
+    async def connect(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId,
+        websocket: WebSocket,
+    ) -> None:
         await websocket.accept()
         async with self._lock:
-            self._connections[scenario_id].add(websocket)
+            key = (workspace_id, scenario_id)
+            bucket = self._connections.get(key)
+            if bucket is None:
+                bucket = set()
+                self._connections[key] = bucket
+            bucket.add(websocket)
 
-    def disconnect(self, scenario_id: ScenarioId, websocket: WebSocket) -> None:
-        self._connections[scenario_id].discard(websocket)
+    def disconnect(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId,
+        websocket: WebSocket,
+    ) -> None:
+        key = (workspace_id, scenario_id)
+        bucket = self._connections.get(key)
+        if bucket is None:
+            return
+        bucket.discard(websocket)
+        if not bucket:
+            self._connections.pop(key, None)
 
-    def connection_count(self, scenario_id: ScenarioId | None = None) -> int:
-        if scenario_id is not None:
-            return len(self._connections[scenario_id])
-        return sum(len(sockets) for sockets in self._connections.values())
+    def active_workspaces(self, scenario_id: ScenarioId | None = None) -> set[str]:
+        result: set[str] = set()
+        for (workspace_id, bucket_scenario), sockets in self._connections.items():
+            if not sockets:
+                continue
+            if scenario_id is None or bucket_scenario == scenario_id:
+                result.add(workspace_id)
+        return result
+
+    def connection_count(
+        self,
+        scenario_id: ScenarioId | None = None,
+        workspace_id: str | None = None,
+    ) -> int:
+        total = 0
+        for (bucket_ws, bucket_scenario), sockets in self._connections.items():
+            if scenario_id is not None and bucket_scenario != scenario_id:
+                continue
+            if workspace_id is not None and bucket_ws != workspace_id:
+                continue
+            total += len(sockets)
+        return total
 
     def _encode_envelope(self, envelope: WsEnvelope) -> bytes:
         packed: object = msgpack.packb(
@@ -45,9 +82,14 @@ class MessagePackWsHub:
         payload = self._encode_envelope(envelope)
         await websocket.send_bytes(payload)
 
-    async def broadcast(self, envelope: WsEnvelope) -> None:
+    async def broadcast(
+        self,
+        envelope: WsEnvelope,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> None:
+        key = (workspace_id, envelope.scenario_id)
         async with self._lock:
-            targets = list(self._connections[envelope.scenario_id])
+            targets = list(self._connections.get(key, ()))
         if not targets:
             return
         payload = self._encode_envelope(envelope)
@@ -57,13 +99,17 @@ class MessagePackWsHub:
                 await websocket.send_bytes(payload)
             except (WebSocketDisconnect, RuntimeError, OSError) as exc:
                 logger.warning(
-                    "Removing disconnected WebSocket from scenario=%s during broadcast: %s",
+                    "Removing disconnected WebSocket from workspace=%s scenario=%s: %s",
+                    workspace_id,
                     envelope.scenario_id,
                     exc,
                 )
                 stale.append(websocket)
         if stale:
             async with self._lock:
-                bucket = self._connections[envelope.scenario_id]
-                for websocket in stale:
-                    bucket.discard(websocket)
+                bucket = self._connections.get(key)
+                if bucket is not None:
+                    for websocket in stale:
+                        bucket.discard(websocket)
+                    if not bucket:
+                        self._connections.pop(key, None)

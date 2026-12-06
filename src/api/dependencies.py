@@ -1,11 +1,21 @@
+import asyncio
+import logging
+import re
 import time
 from typing import Annotated, cast
 
-from fastapi import Depends, Query, Request, WebSocket
+from fastapi import Depends, Header, Query, Request, WebSocket
 from fastapi import Path as ApiPath
 
 from src.api.ws_hub import MessagePackWsHub
-from src.config import AppSettings
+from src.config import (
+    DEFAULT_WORKSPACE_ID,
+    SHARED_LIVE_CAMERA_WORKSPACE_ID,
+    WORKSPACE_HEADER_NAME,
+    AppSettings,
+)
+from src.domain.exceptions import InvalidWorkspaceIdError
+from src.domain.schemas import WorkspaceSessionResponse
 from src.engine.causal_basket import CausalBasketEngine
 from src.engine.dark_inventory import ParticleFilterEngine
 from src.engine.rescue_agent import CheckoutRescueAgent
@@ -22,9 +32,23 @@ from src.gen.contracts import (
 )
 from src.storage.repository import SCENARIO_IDS, InventoryRepository
 
+logger = logging.getLogger(__name__)
+WORKSPACE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def validate_workspace_id(raw_workspace_id: str | None) -> str:
+    if raw_workspace_id is None:
+        return DEFAULT_WORKSPACE_ID
+    cleaned = raw_workspace_id.strip()
+    if not cleaned:
+        return DEFAULT_WORKSPACE_ID
+    if not WORKSPACE_ID_PATTERN.fullmatch(cleaned):
+        raise InvalidWorkspaceIdError(cleaned)
+    return cleaned
 
 
 class GoodStockRuntime:
@@ -49,9 +73,7 @@ class GoodStockRuntime:
         self.optimizer: RestockOptimizer = optimizer
         self.rescue_agent: CheckoutRescueAgent = rescue_agent
         self.ws_hub: MessagePackWsHub = ws_hub
-        self.tasks_cache: dict[ScenarioId, list[RestockTask]] = {
-            scenario_id: [] for scenario_id in SCENARIO_IDS
-        }
+        self.tasks_cache: dict[tuple[str, ScenarioId], list[RestockTask]] = {}
         self.started_at_ms: int = now_ms()
         self.products_by_sku: dict[str, ProductSpec] = {
             product.sku_id: product for product in catalog.products
@@ -70,6 +92,75 @@ class GoodStockRuntime:
             enabled=settings.enable_shopper_sim,
         )
 
+    def resolve_workspace(
+        self,
+        raw_workspace_id: str | None,
+        scenario_id: ScenarioId | None = None,
+    ) -> str:
+        validated = validate_workspace_id(raw_workspace_id)
+        if scenario_id == "live_camera":
+            return SHARED_LIVE_CAMERA_WORKSPACE_ID
+        return validated
+
+    async def evict_workspaces_runtime(self, workspace_ids: list[str]) -> None:
+        for workspace_id in workspace_ids:
+            for scenario_id in SCENARIO_IDS:
+                self.tasks_cache.pop((workspace_id, scenario_id), None)
+            self.particle_filter.evict_workspace(workspace_id)
+            await self.shopper_sim.evict_workspace(workspace_id)
+
+    async def create_workspace(self) -> WorkspaceSessionResponse:
+        protected = self.ws_hub.active_workspaces()
+        session, evicted = await self.repo.create_workspace(protected_workspace_ids=protected)
+        if evicted:
+            await self.evict_workspaces_runtime(evicted)
+        await self.recompute_engine(session.workspace_id, "sim_lider")
+        return session
+
+    async def ensure_workspace_ready(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId | None = None,
+    ) -> str:
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        protected = self.ws_hub.active_workspaces()
+        evicted = await self.repo.ensure_workspace(
+            effective_ws,
+            scenario_id=scenario_id,
+            protected_workspace_ids=protected,
+        )
+        if evicted:
+            await self.evict_workspaces_runtime(evicted)
+        return effective_ws
+
+    async def get_tasks(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId,
+    ) -> list[RestockTask]:
+        effective_ws = await self.ensure_workspace_ready(workspace_id, scenario_id)
+        key = (effective_ws, scenario_id)
+        cached = self.tasks_cache.get(key)
+        if cached is None:
+            return list(await self.recompute_engine(effective_ws, scenario_id))
+        return list(cached)
+
+    async def run_workspace_gc_loop(self) -> None:
+        while True:
+            await asyncio.sleep(60.0)
+            try:
+                protected = self.ws_hub.active_workspaces()
+                purged = await self.repo.purge_expired_workspaces(
+                    protected_workspace_ids=protected
+                )
+                if purged:
+                    await self.evict_workspaces_runtime(purged)
+                    logger.info("Purged %d expired workspaces", len(purged))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Workspace GC cycle failed: %s", exc)
+
     def mark_live_camera_signal(self) -> None:
         self.last_live_camera_signal_ms = now_ms()
 
@@ -80,11 +171,20 @@ class GoodStockRuntime:
             return False
         return (now_ms() - self.last_live_camera_signal_ms) <= self.live_camera_ttl_ms
 
-    async def recompute_engine(self, scenario_id: ScenarioId) -> list[RestockTask]:
+    async def recompute_engine(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId,
+    ) -> list[RestockTask]:
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
         started = time.perf_counter()
-        states = await self.repo.get_inventory(scenario_id)
-        assignments = await self.repo.get_assignments(scenario_id)
-        estimates = self.particle_filter.estimate_batch(scenario_id, states)
+        states = await self.repo.get_inventory(scenario_id, effective_ws)
+        assignments = await self.repo.get_assignments(scenario_id, effective_ws)
+        estimates = self.particle_filter.estimate_batch(
+            scenario_id,
+            states,
+            workspace_id=effective_ws,
+        )
         estimated_carts = {
             sku_id: estimate.estimated_cart_stock
             for sku_id, estimate in estimates.items()
@@ -108,20 +208,31 @@ class GoodStockRuntime:
             estimated_carts=estimated_carts,
             stockout_probs=stockout_probs,
             engine_latency_ms=elapsed_ms,
+            workspace_id=effective_ws,
         )
         total_cbar = sum(c.total_cbar_clp for c in cbar_map.values())
-        await self.repo.record_metrics_snapshot(scenario_id, total_cbar)
-        self.tasks_cache[scenario_id] = tasks
+        await self.repo.record_metrics_snapshot(
+            scenario_id,
+            total_cbar,
+            workspace_id=effective_ws,
+        )
+        self.tasks_cache[(effective_ws, scenario_id)] = tasks
         return tasks
 
     async def build_envelope(
         self,
+        workspace_id: str,
         scenario_id: ScenarioId,
         frame_type: WsFrameType,
         ack_event_id: str | None = None,
     ) -> WsEnvelope:
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        key = (effective_ws, scenario_id)
+        if key not in self.tasks_cache:
+            await self.recompute_engine(effective_ws, scenario_id)
         seq, inventory, alerts, misplaced_items, metrics = await self.repo.get_snapshot_bundle(
-            scenario_id
+            scenario_id,
+            effective_ws,
         )
         return WsEnvelope(
             frame_type=frame_type,
@@ -129,9 +240,9 @@ class GoodStockRuntime:
             seq=seq,
             sent_at_ms=now_ms(),
             inventory=inventory,
-            tasks=list(self.tasks_cache.get(scenario_id, [])),
+            tasks=list(self.tasks_cache.get(key, [])),
             alerts=alerts,
-            active_carts=list(self.shopper_sim.active_carts.get(scenario_id, [])),
+            active_carts=self.shopper_sim.get_active_carts(scenario_id, effective_ws),
             misplaced_items=misplaced_items,
             metrics=metrics,
             ack_event_id=ack_event_id,
@@ -139,21 +250,35 @@ class GoodStockRuntime:
 
     async def broadcast_frame(
         self,
+        workspace_id: str,
         scenario_id: ScenarioId,
         frame_type: WsFrameType,
         ack_event_id: str | None = None,
     ) -> None:
-        envelope = await self.build_envelope(scenario_id, frame_type, ack_event_id=ack_event_id)
-        await self.ws_hub.broadcast(envelope)
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        envelope = await self.build_envelope(
+            effective_ws,
+            scenario_id,
+            frame_type,
+            ack_event_id=ack_event_id,
+        )
+        await self.ws_hub.broadcast(envelope, effective_ws)
 
     async def recompute_and_broadcast(
         self,
+        workspace_id: str,
         scenario_id: ScenarioId,
         frame_type: WsFrameType,
         ack_event_id: str | None = None,
     ) -> None:
-        await self.recompute_engine(scenario_id)
-        await self.broadcast_frame(scenario_id, frame_type, ack_event_id=ack_event_id)
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        await self.recompute_engine(effective_ws, scenario_id)
+        await self.broadcast_frame(
+            effective_ws,
+            scenario_id,
+            frame_type,
+            ack_event_id=ack_event_id,
+        )
 
 
 def get_runtime(request: Request) -> GoodStockRuntime:
@@ -164,8 +289,21 @@ def get_ws_runtime(websocket: WebSocket) -> GoodStockRuntime:
     return cast("GoodStockRuntime", websocket.app.state.runtime)
 
 
+def get_workspace_id(
+    workspace_header: Annotated[
+        str | None,
+        Header(
+            alias=WORKSPACE_HEADER_NAME,
+            description="id:optional_anonymous_workspace_session",
+        ),
+    ] = None,
+) -> str:
+    return validate_workspace_id(workspace_header)
+
+
 RuntimeDep = Annotated[GoodStockRuntime, Depends(get_runtime)]
 WsRuntimeDep = Annotated[GoodStockRuntime, Depends(get_ws_runtime)]
+WorkspaceIdDep = Annotated[str, Depends(get_workspace_id)]
 
 ScenarioQuery = Annotated[
     ScenarioId,

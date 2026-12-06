@@ -19,11 +19,17 @@ from src.api.routers import (
     restock,
     scenarios,
     storefront,
+    workspaces,
     ws,
 )
 from src.api.routers import settings as settings_router
 from src.api.ws_hub import MessagePackWsHub
-from src.config import AppSettings
+from src.config import (
+    DEFAULT_WORKSPACE_ID,
+    SHARED_LIVE_CAMERA_WORKSPACE_ID,
+    WORKSPACE_HEADER_NAME,
+    AppSettings,
+)
 from src.domain.exceptions import GoodStockDomainError
 from src.domain.schemas import ApiErrorResponse
 from src.engine.causal_basket import CausalBasketEngine
@@ -32,7 +38,7 @@ from src.engine.rescue_agent import CheckoutRescueAgent
 from src.engine.restock_optimizer import RestockOptimizer
 from src.gen.contracts import CatalogContract, StoreAnchorsContract
 from src.logging_config import configure_logging
-from src.storage.repository import SCENARIO_IDS, InventoryRepository
+from src.storage.repository import InventoryRepository
 
 
 def _load_catalog(contracts_dir: Path) -> CatalogContract:
@@ -64,7 +70,12 @@ def create_app(
 
     store_catalog = _load_catalog(resolved_contracts)
     anchors = _load_anchors(resolved_contracts)
-    repo = InventoryRepository(db_path=resolved_db, catalog=store_catalog)
+    repo = InventoryRepository(
+        db_path=resolved_db,
+        catalog=store_catalog,
+        workspace_ttl_seconds=resolved_settings.workspace_ttl_seconds,
+        max_workspaces=resolved_settings.max_workspaces,
+    )
     particle_filter = ParticleFilterEngine(catalog=store_catalog)
     causal_engine = CausalBasketEngine(catalog=store_catalog)
     optimizer = RestockOptimizer(catalog=store_catalog, anchors=anchors)
@@ -90,24 +101,30 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await runtime.repo.initialize()
-        for scenario_id in SCENARIO_IDS:
-            await runtime.recompute_engine(scenario_id)
-        sweeper_task = asyncio.create_task(runtime.shopper_sim.run_reconciliation_sweeper())
+        await runtime.recompute_engine(DEFAULT_WORKSPACE_ID, "sim_lider")
+        await runtime.recompute_engine(SHARED_LIVE_CAMERA_WORKSPACE_ID, "live_camera")
+        sweeper_task = asyncio.create_task(
+            runtime.shopper_sim.run_reconciliation_sweeper(runtime.ws_hub.active_workspaces)
+        )
         shopper_task = (
-            asyncio.create_task(runtime.shopper_sim.run_shopper_loop(runtime.broadcast_frame))
+            asyncio.create_task(
+                runtime.shopper_sim.run_shopper_loop(
+                    runtime.broadcast_frame,
+                    runtime.ws_hub.active_workspaces,
+                )
+            )
             if runtime.shopper_sim.enabled
             else None
         )
+        gc_task = asyncio.create_task(runtime.run_workspace_gc_loop())
         try:
             yield
         finally:
-            sweeper_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sweeper_task
-            if shopper_task is not None:
-                shopper_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await shopper_task
+            for bg_task in (gc_task, sweeper_task, shopper_task):
+                if bg_task is not None:
+                    bg_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await bg_task
             await runtime.shopper_sim.stop_all_workers()
             await runtime.repo.close()
 
@@ -119,7 +136,7 @@ def create_app(
         {"name": "alerts", "description": "reconciliation_alerts_and_resolution"},
         {"name": "scenarios", "description": "scenario_reset_and_synthetic_rush"},
         {"name": "settings", "description": "scenario_thresholds_and_sim_controls"},
-        {"name": "session", "description": "operator_session_and_role_context"},
+        {"name": "session", "description": "operator_session_and_anonymous_workspaces"},
     ]
 
     app = FastAPI(
@@ -127,7 +144,8 @@ def create_app(
         version="1.0.0",
         summary="operational_inventory_and_causal_restock_api",
         description=(
-            "protocol=REST/JSON; ws_endpoint=/ws/{scenario_id}; "
+            "protocol=REST/JSON; session_header=X-GoodStock-Session; "
+            "ws_endpoint=/ws/{scenario_id}?session_id={workspace_id}; "
             "ws_encoding=msgpack; extra_fields=forbid"
         ),
         servers=[{"url": "/", "description": "active_origin"}],
@@ -141,7 +159,7 @@ def create_app(
         allow_origins=runtime.allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Content-Type", "Idempotency-Key"],
+        allow_headers=["Content-Type", "Idempotency-Key", WORKSPACE_HEADER_NAME],
     )
 
     @app.middleware("http")
@@ -186,6 +204,7 @@ def create_app(
     app.include_router(scenarios.router)
     app.include_router(metrics.router)
     app.include_router(settings_router.router)
+    app.include_router(workspaces.router)
     app.include_router(ws.router)
 
     attach_contract_schemas(app)

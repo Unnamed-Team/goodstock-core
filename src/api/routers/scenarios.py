@@ -2,7 +2,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter
 
-from src.api.dependencies import RuntimeDep, ScenarioPath, now_ms
+from src.api.dependencies import RuntimeDep, ScenarioPath, WorkspaceIdDep, now_ms
 from src.domain.schemas import ApiErrorResponse, RushSimulationResponse, ScenarioResetResponse
 from src.gen.contracts import StoreEventPayload
 
@@ -37,13 +37,15 @@ def _split_quantity(total: int, max_chunk: int) -> list[int]:
 )
 async def reset_scenario(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioPath,
 ) -> ScenarioResetResponse:
-    await runtime.shopper_sim.cancel_scenario_workers(scenario_id)
-    response = await runtime.repo.reset_scenario(scenario_id)
-    runtime.shopper_sim.reset_carts(scenario_id)
-    runtime.particle_filter.reset(scenario_id)
-    await runtime.recompute_and_broadcast(scenario_id, "SCENARIO_RESET")
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    await runtime.shopper_sim.cancel_scenario_workers(scenario_id, effective_ws)
+    response = await runtime.repo.reset_scenario(scenario_id, workspace_id=effective_ws)
+    runtime.shopper_sim.reset_carts(scenario_id, effective_ws)
+    runtime.particle_filter.reset(scenario_id, workspace_id=effective_ws)
+    await runtime.recompute_and_broadcast(effective_ws, scenario_id, "SCENARIO_RESET")
     return response
 
 
@@ -63,11 +65,13 @@ async def reset_scenario(
 )
 async def simulate_rush(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioPath,
 ) -> RushSimulationResponse:
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
     ts = now_ms()
     rush_token = uuid4().hex[:10]
-    inventory_map = await runtime.repo.get_inventory_map(scenario_id)
+    inventory_map = await runtime.repo.get_inventory_map(scenario_id, effective_ws)
     planned_events: list[StoreEventPayload] = []
     event_idx = 0
 
@@ -133,14 +137,14 @@ async def simulate_rush(
 
     events_applied = 0
     for event in planned_events:
-        ingest_result = await runtime.repo.apply_event(event)
+        ingest_result = await runtime.repo.apply_event(event, workspace_id=effective_ws)
         if not ingest_result.deduplicated:
             events_applied += 1
 
-    tasks = await runtime.recompute_engine(scenario_id)
-    await runtime.broadcast_frame(scenario_id, "INVENTORY_UPDATED")
+    tasks = await runtime.recompute_engine(effective_ws, scenario_id)
+    await runtime.broadcast_frame(effective_ws, scenario_id, "INVENTORY_UPDATED")
     top_task_sku_id = tasks[0].sku_id if tasks else None
-    seq = await runtime.repo.get_seq(scenario_id)
+    seq = await runtime.repo.get_seq(scenario_id, effective_ws)
     return RushSimulationResponse(
         scenario_id=scenario_id,
         events_applied=events_applied,

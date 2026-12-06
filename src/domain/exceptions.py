@@ -198,3 +198,16 @@ class ScenarioNotFoundError(GoodStockDomainError):
         )
         raw_scenario = merged_details.get("scenario_id", "" if is_free_text else scenario_id)
         self.scenario_id = str(raw_scenario)
+
+
+class InvalidWorkspaceIdError(GoodStockDomainError):
+    workspace_id: str
+
+    def __init__(self, workspace_id: str) -> None:
+        super().__init__(
+            "El identificador de sesión de trabajo no es válido.",
+            error_code="INVALID_WORKSPACE_ID",
+            status_code=422,
+            details={"workspace_id": workspace_id[:64]},
+        )
+        self.workspace_id = workspace_id

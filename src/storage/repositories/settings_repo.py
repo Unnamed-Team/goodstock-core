@@ -1,6 +1,7 @@
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import DEFAULT_WORKSPACE_ID
 from src.domain.schemas import (
     OperatorSession,
     StoreSettings,
@@ -34,10 +35,16 @@ class SettingsRepository:
             updated_at_ms=0,
         )
 
-    async def seed_session(self, session: AsyncSession, now_ms: int) -> None:
+    async def seed_session(
+        self,
+        session: AsyncSession,
+        now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> None:
         await session.execute(
             sqlite_insert(OperatorSessionRow)
             .values(
+                workspace_id=workspace_id,
                 session_id="default",
                 operator_name="Operador Turno",
                 role="SUPERVISOR",
@@ -45,7 +52,12 @@ class SettingsRepository:
                 active=True,
                 updated_at_ms=now_ms,
             )
-            .on_conflict_do_nothing(index_elements=[OperatorSessionRow.session_id])
+            .on_conflict_do_nothing(
+                index_elements=[
+                    OperatorSessionRow.workspace_id,
+                    OperatorSessionRow.session_id,
+                ]
+            )
         )
 
     async def seed_settings(
@@ -53,22 +65,34 @@ class SettingsRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         defaults = self.default_settings(scenario_id)
         await session.execute(
             sqlite_insert(StoreSettingsRow)
             .values(
+                workspace_id=workspace_id,
                 scenario_id=scenario_id,
                 reconciliation_window_seconds=defaults.reconciliation_window_seconds,
                 low_confidence_threshold=defaults.low_confidence_threshold,
                 shopper_sim_enabled=defaults.shopper_sim_enabled,
                 updated_at_ms=now_ms,
             )
-            .on_conflict_do_nothing(index_elements=[StoreSettingsRow.scenario_id])
+            .on_conflict_do_nothing(
+                index_elements=[
+                    StoreSettingsRow.workspace_id,
+                    StoreSettingsRow.scenario_id,
+                ]
+            )
         )
 
-    async def get_settings(self, session: AsyncSession, scenario_id: ScenarioId) -> StoreSettings:
-        row = await session.get(StoreSettingsRow, scenario_id)
+    async def get_settings(
+        self,
+        session: AsyncSession,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> StoreSettings:
+        row = await session.get(StoreSettingsRow, (workspace_id, scenario_id))
         if row is None:
             return self.default_settings(scenario_id)
         return row.to_schema()
@@ -78,6 +102,7 @@ class SettingsRepository:
         session: AsyncSession,
         request: UpdateStoreSettingsRequest,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> StoreSettings:
         next_settings = StoreSettings(
             scenario_id=request.scenario_id,
@@ -87,6 +112,7 @@ class SettingsRepository:
             updated_at_ms=now_ms,
         )
         stmt = sqlite_insert(StoreSettingsRow).values(
+            workspace_id=workspace_id,
             scenario_id=next_settings.scenario_id,
             reconciliation_window_seconds=next_settings.reconciliation_window_seconds,
             low_confidence_threshold=next_settings.low_confidence_threshold,
@@ -94,7 +120,10 @@ class SettingsRepository:
             updated_at_ms=next_settings.updated_at_ms,
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[StoreSettingsRow.scenario_id],
+            index_elements=[
+                StoreSettingsRow.workspace_id,
+                StoreSettingsRow.scenario_id,
+            ],
             set_={
                 "reconciliation_window_seconds": stmt.excluded.reconciliation_window_seconds,
                 "low_confidence_threshold": stmt.excluded.low_confidence_threshold,
@@ -105,8 +134,12 @@ class SettingsRepository:
         await session.execute(stmt)
         return next_settings
 
-    async def get_session(self, session: AsyncSession) -> OperatorSession:
-        row = await session.get(OperatorSessionRow, "default")
+    async def get_session(
+        self,
+        session: AsyncSession,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> OperatorSession:
+        row = await session.get(OperatorSessionRow, (workspace_id, "default"))
         if row is None:
             return self.default_session()
         return row.to_schema()
@@ -116,6 +149,7 @@ class SettingsRepository:
         session: AsyncSession,
         request: UpdateSessionRequest,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> OperatorSession:
         next_session = OperatorSession(
             session_id="default",
@@ -126,6 +160,7 @@ class SettingsRepository:
             updated_at_ms=now_ms,
         )
         stmt = sqlite_insert(OperatorSessionRow).values(
+            workspace_id=workspace_id,
             session_id=next_session.session_id,
             operator_name=next_session.operator_name,
             role=next_session.role,
@@ -134,7 +169,10 @@ class SettingsRepository:
             updated_at_ms=next_session.updated_at_ms,
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[OperatorSessionRow.session_id],
+            index_elements=[
+                OperatorSessionRow.workspace_id,
+                OperatorSessionRow.session_id,
+            ],
             set_={
                 "operator_name": stmt.excluded.operator_name,
                 "role": stmt.excluded.role,

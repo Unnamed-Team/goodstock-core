@@ -196,3 +196,14 @@ class UpdateProductImageRequest(BaseModel):
     )
 
     image_url: str = Field(min_length=1, max_length=2048, description="uri:product_image_url")
+
+
+class WorkspaceSessionResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:anonymous_workspace_session"},
+    )
+
+    workspace_id: str = Field(min_length=1, max_length=64, description="id:anonymous_workspace_id")
+    created_at_ms: int = Field(ge=0, description="epoch_ms; workspace_created_timestamp")
+    expires_at_ms: int = Field(ge=0, description="epoch_ms; workspace_expiration_timestamp")

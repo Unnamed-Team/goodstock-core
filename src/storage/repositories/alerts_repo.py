@@ -3,6 +3,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import DEFAULT_WORKSPACE_ID
 from src.domain.exceptions import AlertNotFoundError
 from src.domain.state_machine import build_expired_window_alert
 from src.gen.contracts import ProductSpec, ReconciliationAlert, ScenarioId
@@ -14,10 +15,14 @@ class AlertsRepository:
         self,
         session: AsyncSession,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> list[ReconciliationAlert]:
         stmt = (
             select(AlertRow)
-            .where(AlertRow.scenario_id == scenario_id)
+            .where(
+                AlertRow.workspace_id == workspace_id,
+                AlertRow.scenario_id == scenario_id,
+            )
             .order_by(AlertRow.created_at_ms.desc(), AlertRow.alert_id.desc())
         )
         rows = (await session.execute(stmt)).scalars().all()
@@ -27,9 +32,11 @@ class AlertsRepository:
         self,
         session: AsyncSession,
         alert: ReconciliationAlert,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         session.add(
             AlertRow(
+                workspace_id=workspace_id,
                 alert_id=alert.alert_id,
                 scenario_id=alert.scenario_id,
                 sku_id=alert.sku_id,
@@ -51,8 +58,10 @@ class AlertsRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         alert_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> AlertRow:
         stmt = select(AlertRow).where(
+            AlertRow.workspace_id == workspace_id,
             AlertRow.alert_id == alert_id,
             AlertRow.scenario_id == scenario_id,
         )
@@ -67,10 +76,12 @@ class AlertsRepository:
         scenario_id: ScenarioId,
         products_by_sku: dict[str, ProductSpec],
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> list[ReconciliationAlert]:
         stmt = (
             select(PendingRemovalLotRow)
             .where(
+                PendingRemovalLotRow.workspace_id == workspace_id,
                 PendingRemovalLotRow.scenario_id == scenario_id,
                 PendingRemovalLotRow.expires_at_ms <= now_ms,
                 PendingRemovalLotRow.remaining_qty > 0,
@@ -96,6 +107,6 @@ class AlertsRepository:
                 confidence=row.confidence,
                 now_ms=now_ms,
             )
-            await self.insert_alert(session, alert)
+            await self.insert_alert(session, alert, workspace_id)
             created_alerts.append(alert)
         return created_alerts

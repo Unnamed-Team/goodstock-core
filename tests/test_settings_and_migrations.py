@@ -183,9 +183,10 @@ async def test_legacy_pre_alembic_database_is_stamped_and_readable(
             ).fetchall()
         }
         assert "alembic_version" in tables
+        assert "workspaces" in tables
         version_row = verify_conn.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone()
-        assert version_row == ("0001",)
+        assert version_row == ("0002",)
     finally:
         verify_conn.close()

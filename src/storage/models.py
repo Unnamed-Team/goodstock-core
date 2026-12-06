@@ -32,6 +32,18 @@ class Base(DeclarativeBase):
     pass
 
 
+class WorkspaceRow(Base):
+    __tablename__ = "workspaces"
+    __table_args__ = (
+        Index("idx_workspaces_expires", "expires_at_ms"),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    created_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_seen_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ProductRow(Base):
     __tablename__ = "products"
 
@@ -79,6 +91,7 @@ class ProductRow(Base):
 class ScenarioSeqRow(Base):
     __tablename__ = "scenario_seq"
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, primary_key=True)
     seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
 
@@ -97,6 +110,7 @@ class InventoryStateRow(Base):
         CheckConstraint("available_online >= 0", name="ck_inv_available_online_nonneg"),
     )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, primary_key=True)
     sku_id: Mapped[str] = mapped_column(Text, primary_key=True)
     erp_stock: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -153,7 +167,11 @@ class InventoryStateRow(Base):
 
 class ProcessedEventRow(Base):
     __tablename__ = "processed_events"
+    __table_args__ = (
+        Index("idx_processed_events_ws_scenario", "workspace_id", "scenario_id"),
+    )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     event_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, nullable=False)
     sku_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -167,9 +185,10 @@ class PendingRemovalLotRow(Base):
     __tablename__ = "pending_removal_lots"
     __table_args__ = (
         CheckConstraint("remaining_qty >= 0", name="ck_lots_remaining_qty_nonneg"),
-        Index("idx_pending_lots_fifo", "scenario_id", "sku_id", "created_at_ms"),
+        Index("idx_pending_lots_fifo", "workspace_id", "scenario_id", "sku_id", "created_at_ms"),
     )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     lot_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, nullable=False)
     sku_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -186,9 +205,16 @@ class MisplacedItemRow(Base):
     __tablename__ = "misplaced_items"
     __table_args__ = (
         CheckConstraint("quantity > 0", name="ck_misplaced_quantity_pos"),
-        Index("idx_misplaced_scenario_status", "scenario_id", "status", "created_at_ms"),
+        Index(
+            "idx_misplaced_scenario_status",
+            "workspace_id",
+            "scenario_id",
+            "status",
+            "created_at_ms",
+        ),
     )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     drop_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, nullable=False)
     sku_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -228,9 +254,10 @@ class MisplacedItemRow(Base):
 class AlertRow(Base):
     __tablename__ = "alerts"
     __table_args__ = (
-        Index("idx_alerts_scenario_created", "scenario_id", desc("created_at_ms")),
+        Index("idx_alerts_scenario_created", "workspace_id", "scenario_id", desc("created_at_ms")),
     )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     alert_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, nullable=False)
     sku_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -266,6 +293,7 @@ class AlertRow(Base):
 class AbMetricsRow(Base):
     __tablename__ = "ab_metrics"
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, primary_key=True)
     erp_blind_stockouts: Mapped[int] = mapped_column(
         Integer,
@@ -319,6 +347,7 @@ class AbMetricsRow(Base):
 class RestockAssignmentRow(Base):
     __tablename__ = "restock_assignments"
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, primary_key=True)
     sku_id: Mapped[str] = mapped_column(Text, primary_key=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
@@ -335,6 +364,7 @@ class RestockAssignmentRow(Base):
 class StoreSettingsRow(Base):
     __tablename__ = "store_settings"
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scenario_id: Mapped[str] = mapped_column(Text, primary_key=True)
     reconciliation_window_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     low_confidence_threshold: Mapped[float] = mapped_column(Float, nullable=False)
@@ -358,10 +388,11 @@ class StoreSettingsRow(Base):
 class MetricsHistoryRow(Base):
     __tablename__ = "metrics_history"
     __table_args__ = (
-        Index("idx_metrics_history_scenario_id", "scenario_id", desc("id")),
+        Index("idx_metrics_history_scenario_id", "workspace_id", "scenario_id", desc("id")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    workspace_id: Mapped[str] = mapped_column(Text, nullable=False)
     scenario_id: Mapped[str] = mapped_column(Text, nullable=False)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     ts_ms: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -387,6 +418,7 @@ class MetricsHistoryRow(Base):
 class OperatorSessionRow(Base):
     __tablename__ = "operator_sessions"
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
     operator_name: Mapped[str] = mapped_column(Text, nullable=False)
     role: Mapped[str] = mapped_column(Text, nullable=False)

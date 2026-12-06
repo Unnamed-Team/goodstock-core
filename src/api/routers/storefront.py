@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Header
 
-from src.api.dependencies import RuntimeDep
+from src.api.dependencies import RuntimeDep, WorkspaceIdDep
 from src.domain.schemas import AcceptSubstituteResponse, ApiErrorResponse
 from src.gen.contracts import (
     AcceptSubstituteRequest,
@@ -38,12 +38,14 @@ router = APIRouter()
 )
 async def checkout_order(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     payload: CheckoutRequest,
     idempotency_key: Annotated[
         str | None,
         Header(alias="Idempotency-Key", description="idempotency:optional_client_order_key"),
     ] = None,
 ) -> CheckoutResponse:
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
     cleaned_key = idempotency_key.strip() if idempotency_key else ""
     order_id = cleaned_key if cleaned_key else str(uuid4())
     cart_sku_ids = [item.sku_id for item in payload.items]
@@ -57,6 +59,7 @@ async def checkout_order(
             idempotency_key=line_key,
             sku_id=item.sku_id,
             quantity=item.quantity,
+            workspace_id=effective_ws,
         )
         if reserved:
             results.append(
@@ -70,7 +73,9 @@ async def checkout_order(
             )
         else:
             all_reserved = False
-            inventory_map = await runtime.repo.get_inventory_map(payload.scenario_id)
+            inventory_map = await runtime.repo.get_inventory_map(
+                payload.scenario_id, effective_ws
+            )
             offer = await runtime.rescue_agent.recommend(
                 item.sku_id,
                 cart_sku_ids,
@@ -97,8 +102,8 @@ async def checkout_order(
                     )
                 )
 
-    await runtime.recompute_and_broadcast(payload.scenario_id, "INVENTORY_UPDATED")
-    inventory_seq = await runtime.repo.get_seq(payload.scenario_id)
+    await runtime.recompute_and_broadcast(effective_ws, payload.scenario_id, "INVENTORY_UPDATED")
+    inventory_seq = await runtime.repo.get_seq(payload.scenario_id, effective_ws)
     return CheckoutResponse(
         order_id=order_id,
         scenario_id=payload.scenario_id,
@@ -131,8 +136,10 @@ async def checkout_order(
 )
 async def accept_substitute(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     payload: AcceptSubstituteRequest,
 ) -> AcceptSubstituteResponse:
-    response = await runtime.repo.record_substitute_accepted(payload)
-    await runtime.recompute_and_broadcast(payload.scenario_id, "INVENTORY_UPDATED")
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    response = await runtime.repo.record_substitute_accepted(payload, workspace_id=effective_ws)
+    await runtime.recompute_and_broadcast(effective_ws, payload.scenario_id, "INVENTORY_UPDATED")
     return response

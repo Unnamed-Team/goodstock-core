@@ -5,6 +5,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 from scipy.special import ndtr
 
+from src.config import DEFAULT_WORKSPACE_ID
 from src.gen.contracts import CatalogContract, ScenarioId, SkuInventoryState
 
 __all__ = ["DarkInventoryEstimate", "ParticleFilterEngine"]
@@ -83,37 +84,52 @@ class ParticleFilterEngine:
             n_particles, dtype=np.float64
         ).reshape(1, n_particles)
         self._rng: np.random.Generator = np.random.default_rng(seed)
-        self._scenario_rngs: dict[ScenarioId, np.random.Generator] = {
-            scenario: np.random.default_rng(seed) for scenario in SCENARIO_IDS
-        }
-        self._particles: dict[ScenarioId, NDArray[np.float64]] = {
-            scenario: np.zeros((self._n_skus, self._n_particles), dtype=np.float64)
-            for scenario in SCENARIO_IDS
-        }
-        self._log_weights: dict[ScenarioId, NDArray[np.float64]] = {
-            scenario: np.full(
+        self._scenario_rngs: dict[tuple[str, ScenarioId], np.random.Generator] = {}
+        self._particles: dict[tuple[str, ScenarioId], NDArray[np.float64]] = {}
+        self._log_weights: dict[tuple[str, ScenarioId], NDArray[np.float64]] = {}
+        self._prev_pending: dict[tuple[str, ScenarioId], NDArray[np.float64]] = {}
+
+    def _ensure_bucket(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId,
+    ) -> tuple[str, ScenarioId]:
+        if scenario_id not in SCENARIO_IDS:
+            raise ValueError(f"Unknown scenario_id: {scenario_id}")
+        key = (workspace_id, scenario_id)
+        if key not in self._particles:
+            self._scenario_rngs[key] = np.random.default_rng(self._seed)
+            self._particles[key] = np.zeros((self._n_skus, self._n_particles), dtype=np.float64)
+            self._log_weights[key] = np.full(
                 (self._n_skus, self._n_particles),
                 self._uniform_log_weight,
                 dtype=np.float64,
             )
-            for scenario in SCENARIO_IDS
-        }
-        self._prev_pending: dict[ScenarioId, NDArray[np.float64]] = {
-            scenario: np.zeros(self._n_skus, dtype=np.float64)
-            for scenario in SCENARIO_IDS
-        }
+            self._prev_pending[key] = np.zeros(self._n_skus, dtype=np.float64)
+        return key
 
-    def reset(self, scenario_id: ScenarioId | None = None) -> None:
+    def evict_workspace(self, workspace_id: str) -> None:
+        for scenario_id in SCENARIO_IDS:
+            key = (workspace_id, scenario_id)
+            self._scenario_rngs.pop(key, None)
+            self._particles.pop(key, None)
+            self._log_weights.pop(key, None)
+            self._prev_pending.pop(key, None)
+
+    def reset(
+        self,
+        scenario_id: ScenarioId | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> None:
         targets: tuple[ScenarioId, ...] = (
             SCENARIO_IDS if scenario_id is None else (scenario_id,)
         )
         for target in targets:
-            if target not in self._particles:
-                raise ValueError(f"Unknown scenario_id: {target}")
-            self._particles[target].fill(0.0)
-            self._log_weights[target].fill(self._uniform_log_weight)
-            self._prev_pending[target].fill(0.0)
-            self._scenario_rngs[target] = np.random.default_rng(self._seed)
+            key = self._ensure_bucket(workspace_id, target)
+            self._particles[key].fill(0.0)
+            self._log_weights[key].fill(self._uniform_log_weight)
+            self._prev_pending[key].fill(0.0)
+            self._scenario_rngs[key] = np.random.default_rng(self._seed)
         if scenario_id is None:
             self._rng = np.random.default_rng(self._seed)
 
@@ -122,17 +138,17 @@ class ParticleFilterEngine:
         scenario_id: ScenarioId,
         states: list[SkuInventoryState],
         horizon_minutes: float = 20.0,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> dict[str, DarkInventoryEstimate]:
-        if scenario_id not in self._particles:
-            raise ValueError(f"Unknown scenario_id: {scenario_id}")
+        key = self._ensure_bucket(workspace_id, scenario_id)
         batch_size = len(states)
         if batch_size == 0:
             return {}
 
-        rng = self._scenario_rngs[scenario_id]
-        scenario_particles = self._particles[scenario_id]
-        scenario_log_weights = self._log_weights[scenario_id]
-        scenario_prev_pending = self._prev_pending[scenario_id]
+        rng = self._scenario_rngs[key]
+        scenario_particles = self._particles[key]
+        scenario_log_weights = self._log_weights[key]
+        scenario_prev_pending = self._prev_pending[key]
 
         sku_indices_list: list[int] = [0] * batch_size
         pending_list: list[float] = [0.0] * batch_size

@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery, SkuPath
+from src.api.dependencies import RuntimeDep, ScenarioQuery, SkuPath, WorkspaceIdDep
 from src.domain.schemas import ApiErrorResponse
 from src.gen.contracts import RestockDispatchRequest, RestockDispatchResponse, RestockTask
 
@@ -17,9 +17,10 @@ router = APIRouter()
 )
 async def get_tasks(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[RestockTask]:
-    return list(runtime.tasks_cache.get(scenario_id, []))
+    return await runtime.get_tasks(workspace_id, scenario_id)
 
 
 @router.post(
@@ -41,12 +42,18 @@ async def get_tasks(
 )
 async def dispatch_restock(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     sku_id: SkuPath,
     payload: RestockDispatchRequest,
 ) -> RestockDispatchResponse:
-    response = await runtime.repo.dispatch_restock(payload.scenario_id, sku_id)
-    await runtime.recompute_and_broadcast(payload.scenario_id, "INVENTORY_UPDATED")
-    runtime.shopper_sim.schedule_restock_worker(payload.scenario_id, sku_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    response = await runtime.repo.dispatch_restock(
+        payload.scenario_id,
+        sku_id,
+        workspace_id=effective_ws,
+    )
+    await runtime.recompute_and_broadcast(effective_ws, payload.scenario_id, "INVENTORY_UPDATED")
+    runtime.shopper_sim.schedule_restock_worker(payload.scenario_id, sku_id, effective_ws)
     return response
 
 
@@ -69,10 +76,16 @@ async def dispatch_restock(
 )
 async def cancel_restock_dispatch(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     sku_id: SkuPath,
     payload: RestockDispatchRequest,
 ) -> RestockDispatchResponse:
-    await runtime.shopper_sim.cancel_restock_worker(payload.scenario_id, sku_id)
-    response = await runtime.repo.cancel_restock_dispatch(payload.scenario_id, sku_id)
-    await runtime.recompute_and_broadcast(payload.scenario_id, "INVENTORY_UPDATED")
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    await runtime.shopper_sim.cancel_restock_worker(payload.scenario_id, sku_id, effective_ws)
+    response = await runtime.repo.cancel_restock_dispatch(
+        payload.scenario_id,
+        sku_id,
+        workspace_id=effective_ws,
+    )
+    await runtime.recompute_and_broadcast(effective_ws, payload.scenario_id, "INVENTORY_UPDATED")
     return response

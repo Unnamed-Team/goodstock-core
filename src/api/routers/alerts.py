@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies import AlertPath, RuntimeDep, ScenarioQuery
+from src.api.dependencies import AlertPath, RuntimeDep, ScenarioQuery, WorkspaceIdDep
 from src.domain.schemas import ApiErrorResponse
 from src.gen.contracts import AlertReviewRequest, ReconciliationAlert
 
@@ -20,9 +20,11 @@ router = APIRouter()
 )
 async def get_alerts(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[ReconciliationAlert]:
-    return await runtime.repo.get_alerts(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_alerts(scenario_id, effective_ws)
 
 
 @router.post(
@@ -52,9 +54,15 @@ async def get_alerts(
 )
 async def review_alert(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     alert_id: AlertPath,
     payload: AlertReviewRequest,
 ) -> ReconciliationAlert:
-    alert, _state, _seq = await runtime.repo.review_alert(alert_id, payload)
-    await runtime.recompute_and_broadcast(payload.scenario_id, "ALERT_UPDATED")
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    alert, _state, _seq = await runtime.repo.review_alert(
+        alert_id,
+        payload,
+        workspace_id=effective_ws,
+    )
+    await runtime.recompute_and_broadcast(effective_ws, payload.scenario_id, "ALERT_UPDATED")
     return alert

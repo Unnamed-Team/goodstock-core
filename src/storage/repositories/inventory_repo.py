@@ -2,6 +2,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import DEFAULT_WORKSPACE_ID
 from src.domain.exceptions import ScenarioNotFoundError, SkuNotFoundError
 from src.domain.schemas import EventIngestResponse
 from src.domain.state_machine import build_initial_inventory_state
@@ -36,17 +37,21 @@ class InventoryStateRepository:
         scenario_id: ScenarioId,
         products: list[ProductSpec],
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         await session.execute(
             sqlite_insert(ScenarioSeqRow)
-            .values(scenario_id=scenario_id, seq=0)
-            .on_conflict_do_nothing(index_elements=[ScenarioSeqRow.scenario_id])
+            .values(workspace_id=workspace_id, scenario_id=scenario_id, seq=0)
+            .on_conflict_do_nothing(
+                index_elements=[ScenarioSeqRow.workspace_id, ScenarioSeqRow.scenario_id]
+            )
         )
         for product in products:
             initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
             await session.execute(
                 sqlite_insert(InventoryStateRow)
                 .values(
+                    workspace_id=workspace_id,
                     scenario_id=initial_state.scenario_id,
                     sku_id=initial_state.sku_id,
                     erp_stock=initial_state.erp_stock,
@@ -63,7 +68,11 @@ class InventoryStateRepository:
                     updated_at_ms=initial_state.updated_at_ms,
                 )
                 .on_conflict_do_nothing(
-                    index_elements=[InventoryStateRow.scenario_id, InventoryStateRow.sku_id]
+                    index_elements=[
+                        InventoryStateRow.workspace_id,
+                        InventoryStateRow.scenario_id,
+                        InventoryStateRow.sku_id,
+                    ]
                 )
             )
 
@@ -71,9 +80,13 @@ class InventoryStateRepository:
         self,
         session: AsyncSession,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> dict[str, SkuInventoryState]:
         result = await session.execute(
-            select(InventoryStateRow).where(InventoryStateRow.scenario_id == scenario_id)
+            select(InventoryStateRow).where(
+                InventoryStateRow.workspace_id == workspace_id,
+                InventoryStateRow.scenario_id == scenario_id,
+            )
         )
         return {row.sku_id: row.to_contract() for row in result.scalars().all()}
 
@@ -81,8 +94,9 @@ class InventoryStateRepository:
         self,
         session: AsyncSession,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> list[SkuInventoryState]:
-        inv_map = await self.get_inventory_map(session, scenario_id)
+        inv_map = await self.get_inventory_map(session, scenario_id, workspace_id)
         ordered: list[SkuInventoryState] = []
         seen: set[str] = set()
         for sku_id in self._catalog_order:
@@ -100,8 +114,9 @@ class InventoryStateRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> SkuInventoryState:
-        row = await session.get(InventoryStateRow, (scenario_id, sku_id))
+        row = await session.get(InventoryStateRow, (workspace_id, scenario_id, sku_id))
         if row is None:
             raise SkuNotFoundError(sku_id)
         return row.to_contract()
@@ -110,8 +125,10 @@ class InventoryStateRepository:
         self,
         session: AsyncSession,
         state: SkuInventoryState,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         stmt = sqlite_insert(InventoryStateRow).values(
+            workspace_id=workspace_id,
             scenario_id=state.scenario_id,
             sku_id=state.sku_id,
             erp_stock=state.erp_stock,
@@ -128,7 +145,11 @@ class InventoryStateRepository:
             updated_at_ms=state.updated_at_ms,
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[InventoryStateRow.scenario_id, InventoryStateRow.sku_id],
+            index_elements=[
+                InventoryStateRow.workspace_id,
+                InventoryStateRow.scenario_id,
+                InventoryStateRow.sku_id,
+            ],
             set_={
                 "erp_stock": stmt.excluded.erp_stock,
                 "accounting_stock": stmt.excluded.accounting_stock,
@@ -146,12 +167,22 @@ class InventoryStateRepository:
         )
         await session.execute(stmt)
 
-    async def get_seq(self, session: AsyncSession, scenario_id: ScenarioId) -> int:
-        row = await session.get(ScenarioSeqRow, scenario_id)
+    async def get_seq(
+        self,
+        session: AsyncSession,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> int:
+        row = await session.get(ScenarioSeqRow, (workspace_id, scenario_id))
         return row.seq if row is not None else 0
 
-    async def increment_seq(self, session: AsyncSession, scenario_id: ScenarioId) -> int:
-        row = await session.get(ScenarioSeqRow, scenario_id)
+    async def increment_seq(
+        self,
+        session: AsyncSession,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> int:
+        row = await session.get(ScenarioSeqRow, (workspace_id, scenario_id))
         if row is None:
             raise ScenarioNotFoundError(scenario_id)
         next_seq = row.seq + 1
@@ -163,8 +194,9 @@ class InventoryStateRepository:
         self,
         session: AsyncSession,
         event_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> EventIngestResponse | None:
-        row = await session.get(ProcessedEventRow, event_id)
+        row = await session.get(ProcessedEventRow, (workspace_id, event_id))
         if row is None:
             return None
         return EventIngestResponse.model_validate_json(row.response_json)
@@ -179,9 +211,11 @@ class InventoryStateRepository:
         quantity: int,
         response: EventIngestResponse,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         session.add(
             ProcessedEventRow(
+                workspace_id=workspace_id,
                 event_id=event_id,
                 scenario_id=scenario_id,
                 sku_id=sku_id,
@@ -204,9 +238,11 @@ class InventoryStateRepository:
         expires_at_ms: int,
         cart_id: str | None,
         lot_state: str = "IN_CART",
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         session.add(
             PendingRemovalLotRow(
+                workspace_id=workspace_id,
                 lot_id=lot_id,
                 scenario_id=scenario_id,
                 sku_id=sku_id,
@@ -228,6 +264,7 @@ class InventoryStateRepository:
         quantity: int,
         cart_id: str | None = None,
         lot_state: str = "IN_CART",
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         if quantity <= 0:
             return
@@ -236,6 +273,7 @@ class InventoryStateRepository:
             cart_stmt = (
                 select(PendingRemovalLotRow)
                 .where(
+                    PendingRemovalLotRow.workspace_id == workspace_id,
                     PendingRemovalLotRow.scenario_id == scenario_id,
                     PendingRemovalLotRow.sku_id == sku_id,
                     PendingRemovalLotRow.cart_id == cart_id,
@@ -261,6 +299,7 @@ class InventoryStateRepository:
         stmt = (
             select(PendingRemovalLotRow)
             .where(
+                PendingRemovalLotRow.workspace_id == workspace_id,
                 PendingRemovalLotRow.scenario_id == scenario_id,
                 PendingRemovalLotRow.sku_id == sku_id,
                 PendingRemovalLotRow.lot_state == lot_state,
@@ -286,6 +325,7 @@ class InventoryStateRepository:
         now_ms: int,
         expires_at_ms: int,
         drop_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         if quantity <= 0:
             return
@@ -296,6 +336,7 @@ class InventoryStateRepository:
             quantity=quantity,
             cart_id=cart_id,
             lot_state="IN_CART",
+            workspace_id=workspace_id,
         )
         await self.insert_pending_lot(
             session=session,
@@ -308,16 +349,19 @@ class InventoryStateRepository:
             expires_at_ms=expires_at_ms,
             cart_id=None,
             lot_state="MISPLACED",
+            workspace_id=workspace_id,
         )
 
     async def get_misplaced_items(
         self,
         session: AsyncSession,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> list[MisplacedItem]:
         stmt = (
             select(MisplacedItemRow)
             .where(
+                MisplacedItemRow.workspace_id == workspace_id,
                 MisplacedItemRow.scenario_id == scenario_id,
                 MisplacedItemRow.status != "RECOVERED",
             )
@@ -331,8 +375,10 @@ class InventoryStateRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         drop_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> MisplacedItem | None:
         stmt = select(MisplacedItemRow).where(
+            MisplacedItemRow.workspace_id == workspace_id,
             MisplacedItemRow.scenario_id == scenario_id,
             MisplacedItemRow.drop_id == drop_id,
         )
@@ -354,9 +400,11 @@ class InventoryStateRepository:
         position: Vec3,
         quantity: int,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         session.add(
             MisplacedItemRow(
+                workspace_id=workspace_id,
                 drop_id=drop_id,
                 scenario_id=scenario_id,
                 sku_id=product.sku_id,
@@ -381,12 +429,14 @@ class InventoryStateRepository:
         sku_id: str,
         drop_id: str | None,
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         target_drop_id = drop_id
         if target_drop_id is None:
             stmt = (
                 select(MisplacedItemRow.drop_id)
                 .where(
+                    MisplacedItemRow.workspace_id == workspace_id,
                     MisplacedItemRow.scenario_id == scenario_id,
                     MisplacedItemRow.sku_id == sku_id,
                     MisplacedItemRow.status != "RECOVERED",
@@ -399,6 +449,7 @@ class InventoryStateRepository:
             await session.execute(
                 update(MisplacedItemRow)
                 .where(
+                    MisplacedItemRow.workspace_id == workspace_id,
                     MisplacedItemRow.scenario_id == scenario_id,
                     MisplacedItemRow.drop_id == target_drop_id,
                 )
@@ -409,10 +460,14 @@ class InventoryStateRepository:
         self,
         session: AsyncSession,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> dict[str, tuple[AssignmentStatus, int | None]]:
         rows = (
             await session.execute(
-                select(RestockAssignmentRow).where(RestockAssignmentRow.scenario_id == scenario_id)
+                select(RestockAssignmentRow).where(
+                    RestockAssignmentRow.workspace_id == workspace_id,
+                    RestockAssignmentRow.scenario_id == scenario_id,
+                )
             )
         ).scalars().all()
         return {row.sku_id: (row.to_status(), row.dispatched_at_ms) for row in rows}
@@ -422,8 +477,9 @@ class InventoryStateRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> tuple[AssignmentStatus, int | None] | None:
-        row = await session.get(RestockAssignmentRow, (scenario_id, sku_id))
+        row = await session.get(RestockAssignmentRow, (workspace_id, scenario_id, sku_id))
         if row is None:
             return None
         return (row.to_status(), row.dispatched_at_ms)
@@ -435,15 +491,21 @@ class InventoryStateRepository:
         sku_id: str,
         status: AssignmentStatus,
         dispatched_at_ms: int | None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         stmt = sqlite_insert(RestockAssignmentRow).values(
+            workspace_id=workspace_id,
             scenario_id=scenario_id,
             sku_id=sku_id,
             status=status,
             dispatched_at_ms=dispatched_at_ms,
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[RestockAssignmentRow.scenario_id, RestockAssignmentRow.sku_id],
+            index_elements=[
+                RestockAssignmentRow.workspace_id,
+                RestockAssignmentRow.scenario_id,
+                RestockAssignmentRow.sku_id,
+            ],
             set_={
                 "status": stmt.excluded.status,
                 "dispatched_at_ms": stmt.excluded.dispatched_at_ms,
@@ -457,13 +519,15 @@ class InventoryStateRepository:
         scenario_id: ScenarioId,
         sku_id: str,
         status: AssignmentStatus,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         if status == "IDLE":
-            await self.delete_assignment(session, scenario_id, sku_id)
+            await self.delete_assignment(session, scenario_id, sku_id, workspace_id)
             return
         await session.execute(
             update(RestockAssignmentRow)
             .where(
+                RestockAssignmentRow.workspace_id == workspace_id,
                 RestockAssignmentRow.scenario_id == scenario_id,
                 RestockAssignmentRow.sku_id == sku_id,
             )
@@ -475,9 +539,11 @@ class InventoryStateRepository:
         session: AsyncSession,
         scenario_id: ScenarioId,
         sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         await session.execute(
             delete(RestockAssignmentRow).where(
+                RestockAssignmentRow.workspace_id == workspace_id,
                 RestockAssignmentRow.scenario_id == scenario_id,
                 RestockAssignmentRow.sku_id == sku_id,
             )
@@ -489,10 +555,14 @@ class InventoryStateRepository:
         scenario_id: ScenarioId,
         estimated_carts: dict[str, float],
         stockout_probs: dict[str, float],
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         rows = (
             await session.execute(
-                select(InventoryStateRow).where(InventoryStateRow.scenario_id == scenario_id)
+                select(InventoryStateRow).where(
+                    InventoryStateRow.workspace_id == workspace_id,
+                    InventoryStateRow.scenario_id == scenario_id,
+                )
             )
         ).scalars().all()
         for row in rows:
@@ -519,6 +589,7 @@ class InventoryStateRepository:
         scenario_id: ScenarioId,
         products: list[ProductSpec],
         now_ms: int,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> dict[str, SkuInventoryState]:
         for model in (
             InventoryStateRow,
@@ -530,12 +601,17 @@ class InventoryStateRepository:
             MisplacedItemRow,
             MetricsHistoryRow,
         ):
-            await session.execute(delete(model).where(model.scenario_id == scenario_id))
+            await session.execute(
+                delete(model).where(
+                    model.workspace_id == workspace_id,
+                    model.scenario_id == scenario_id,
+                )
+            )
 
-        session.add(AbMetricsRow(scenario_id=scenario_id))
+        session.add(AbMetricsRow(workspace_id=workspace_id, scenario_id=scenario_id))
         seeded_states: dict[str, SkuInventoryState] = {}
         for product in products:
             initial_state = build_initial_inventory_state(scenario_id, product, now_ms)
-            await self.upsert_inventory_state(session, initial_state)
+            await self.upsert_inventory_state(session, initial_state, workspace_id)
             seeded_states[product.sku_id] = initial_state
         return seeded_states

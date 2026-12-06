@@ -3,6 +3,11 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.config import DEFAULT_WORKSPACE_ID, SHARED_LIVE_CAMERA_WORKSPACE_ID
 from src.domain.exceptions import ScenarioNotFoundError
 from src.domain.schemas import (
     AcceptSubstituteResponse,
@@ -13,6 +18,7 @@ from src.domain.schemas import (
     StoreSettings,
     UpdateSessionRequest,
     UpdateStoreSettingsRequest,
+    WorkspaceSessionResponse,
 )
 from src.domain.state_machine import apply_human_alert_resolution, apply_store_event
 from src.gen.contracts import (
@@ -31,6 +37,20 @@ from src.gen.contracts import (
     Vec3,
 )
 from src.storage.database import DatabaseManager
+from src.storage.models import (
+    AbMetricsRow,
+    AlertRow,
+    InventoryStateRow,
+    MetricsHistoryRow,
+    MisplacedItemRow,
+    OperatorSessionRow,
+    PendingRemovalLotRow,
+    ProcessedEventRow,
+    RestockAssignmentRow,
+    ScenarioSeqRow,
+    StoreSettingsRow,
+    WorkspaceRow,
+)
 from src.storage.repositories.alerts_repo import AlertsRepository
 from src.storage.repositories.catalog_repo import CatalogRepository
 from src.storage.repositories.inventory_repo import InventoryStateRepository
@@ -38,31 +58,161 @@ from src.storage.repositories.metrics_repo import MetricsRepository
 from src.storage.repositories.settings_repo import SettingsRepository
 
 SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
+RESERVED_WORKSPACE_IDS: frozenset[str] = frozenset(
+    {DEFAULT_WORKSPACE_ID, SHARED_LIVE_CAMERA_WORKSPACE_ID}
+)
+TOUCH_THROTTLE_MS = 30_000
 
 
 class InventoryRepository:
-    def __init__(self, db_path: Path | str, catalog: CatalogContract) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        catalog: CatalogContract,
+        workspace_ttl_seconds: int = 3600,
+        max_workspaces: int = 100,
+    ) -> None:
         self._db: DatabaseManager = DatabaseManager(db_path)
         self._catalog: CatalogContract = catalog
+        self._workspace_ttl_ms: int = max(60, workspace_ttl_seconds) * 1000
+        self._max_workspaces: int = max(5, max_workspaces)
         catalog_order = tuple(product.sku_id for product in catalog.products)
         self._catalog_repo: CatalogRepository = CatalogRepository(catalog)
         self._inventory_repo: InventoryStateRepository = InventoryStateRepository(catalog_order)
         self._alerts_repo: AlertsRepository = AlertsRepository()
         self._metrics_repo: MetricsRepository = MetricsRepository()
         self._settings_repo: SettingsRepository = SettingsRepository(catalog)
-        self._locks: dict[ScenarioId, asyncio.Lock] = {
-            "sim_lider": asyncio.Lock(),
-            "live_camera": asyncio.Lock(),
-        }
+        self._locks: dict[tuple[str, ScenarioId], asyncio.Lock] = {}
         self._write_lock: asyncio.Lock = asyncio.Lock()
+        self._seeded_workspaces: set[str] = set()
+        self._last_touch_ms: dict[str, int] = {}
 
     @staticmethod
     def _resolve_now_ms(now_ms: int | None) -> int:
         return now_ms if now_ms is not None else int(time.time() * 1000)
 
-    def _require_scenario(self, scenario_id: ScenarioId) -> None:
-        if scenario_id not in self._locks:
+    @staticmethod
+    def resolve_workspace_id(workspace_id: str, scenario_id: ScenarioId) -> str:
+        if scenario_id == "live_camera":
+            return SHARED_LIVE_CAMERA_WORKSPACE_ID
+        return workspace_id
+
+    @staticmethod
+    def _require_scenario(scenario_id: ScenarioId) -> None:
+        if scenario_id not in SCENARIO_IDS:
             raise ScenarioNotFoundError(scenario_id)
+
+    def _lock_for(self, workspace_id: str, scenario_id: ScenarioId) -> asyncio.Lock:
+        self._require_scenario(scenario_id)
+        key = (workspace_id, scenario_id)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def _upsert_workspace_row(
+        self,
+        session: AsyncSession,
+        workspace_id: str,
+        now_ms: int,
+    ) -> int:
+        expires_at_ms = now_ms + self._workspace_ttl_ms
+        stmt = sqlite_insert(WorkspaceRow).values(
+            workspace_id=workspace_id,
+            created_at_ms=now_ms,
+            last_seen_at_ms=now_ms,
+            expires_at_ms=expires_at_ms,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[WorkspaceRow.workspace_id],
+            set_={
+                "last_seen_at_ms": stmt.excluded.last_seen_at_ms,
+                "expires_at_ms": stmt.excluded.expires_at_ms,
+            },
+        )
+        await session.execute(stmt)
+        return expires_at_ms
+
+    async def _seed_workspace_in_session(
+        self,
+        session: AsyncSession,
+        workspace_id: str,
+        products: list[ProductSpec],
+        now_ms: int,
+    ) -> int:
+        expires_at_ms = await self._upsert_workspace_row(session, workspace_id, now_ms)
+        target_scenario: ScenarioId = (
+            "live_camera" if workspace_id == SHARED_LIVE_CAMERA_WORKSPACE_ID else "sim_lider"
+        )
+        await self._metrics_repo.seed_scenario(session, target_scenario, workspace_id)
+        await self._settings_repo.seed_settings(session, target_scenario, now_ms, workspace_id)
+        await self._inventory_repo.seed_scenario(
+            session,
+            target_scenario,
+            products,
+            now_ms,
+            workspace_id,
+        )
+        if workspace_id != SHARED_LIVE_CAMERA_WORKSPACE_ID:
+            await self._settings_repo.seed_session(session, now_ms, workspace_id)
+        return expires_at_ms
+
+    async def _delete_workspace_rows(
+        self,
+        session: AsyncSession,
+        workspace_ids: list[str],
+    ) -> None:
+        if not workspace_ids:
+            return
+        for model in (
+            InventoryStateRow,
+            ProcessedEventRow,
+            PendingRemovalLotRow,
+            AlertRow,
+            AbMetricsRow,
+            RestockAssignmentRow,
+            MisplacedItemRow,
+            MetricsHistoryRow,
+            StoreSettingsRow,
+            OperatorSessionRow,
+            ScenarioSeqRow,
+            WorkspaceRow,
+        ):
+            await session.execute(delete(model).where(model.workspace_id.in_(workspace_ids)))
+
+    def _clear_workspace_memory(self, workspace_ids: list[str]) -> None:
+        for workspace_id in workspace_ids:
+            self._seeded_workspaces.discard(workspace_id)
+            self._last_touch_ms.pop(workspace_id, None)
+            for scenario_id in SCENARIO_IDS:
+                self._locks.pop((workspace_id, scenario_id), None)
+
+    async def _evict_excess_in_session(
+        self,
+        session: AsyncSession,
+        protected_workspace_ids: set[str],
+    ) -> list[str]:
+        rows = (
+            await session.execute(
+                select(WorkspaceRow.workspace_id)
+                .where(WorkspaceRow.workspace_id.not_in(RESERVED_WORKSPACE_IDS))
+                .order_by(WorkspaceRow.last_seen_at_ms.asc(), WorkspaceRow.workspace_id.asc())
+            )
+        ).scalars().all()
+        overflow = len(rows) - self._max_workspaces
+        if overflow <= 0:
+            return []
+        evict_ids: list[str] = []
+        for candidate in rows:
+            if candidate in protected_workspace_ids:
+                continue
+            evict_ids.append(candidate)
+            if len(evict_ids) >= overflow:
+                break
+        if evict_ids:
+            await self._delete_workspace_rows(session, evict_ids)
+        return evict_ids
 
     async def initialize(self) -> None:
         await self._db.initialize()
@@ -70,14 +220,107 @@ class InventoryRepository:
         async with self._write_lock, self._db.new_session() as session, session.begin():
             await self._catalog_repo.seed_products(session, now_ms)
             products = await self._catalog_repo.list_products(session)
-            await self._settings_repo.seed_session(session, now_ms)
-            for scenario_id in SCENARIO_IDS:
-                await self._metrics_repo.seed_scenario(session, scenario_id)
-                await self._settings_repo.seed_settings(session, scenario_id, now_ms)
-                await self._inventory_repo.seed_scenario(session, scenario_id, products, now_ms)
+            await self._seed_workspace_in_session(session, DEFAULT_WORKSPACE_ID, products, now_ms)
+            await self._seed_workspace_in_session(
+                session,
+                SHARED_LIVE_CAMERA_WORKSPACE_ID,
+                products,
+                now_ms,
+            )
+            self._seeded_workspaces.add(DEFAULT_WORKSPACE_ID)
+            self._seeded_workspaces.add(SHARED_LIVE_CAMERA_WORKSPACE_ID)
+            self._last_touch_ms[DEFAULT_WORKSPACE_ID] = now_ms
+            self._last_touch_ms[SHARED_LIVE_CAMERA_WORKSPACE_ID] = now_ms
 
     async def close(self) -> None:
         await self._db.close()
+
+    async def create_workspace(
+        self,
+        now_ms: int | None = None,
+        protected_workspace_ids: set[str] | None = None,
+    ) -> tuple[WorkspaceSessionResponse, list[str]]:
+        ts = self._resolve_now_ms(now_ms)
+        workspace_id = f"ws_{uuid4().hex}"
+        protected = set(protected_workspace_ids) if protected_workspace_ids is not None else set()
+        protected.add(workspace_id)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            products = await self._catalog_repo.list_products(session)
+            expires_at_ms = await self._seed_workspace_in_session(
+                session,
+                workspace_id,
+                products,
+                ts,
+            )
+            evicted = await self._evict_excess_in_session(session, protected)
+        self._seeded_workspaces.add(workspace_id)
+        self._last_touch_ms[workspace_id] = ts
+        self._clear_workspace_memory(evicted)
+        return (
+            WorkspaceSessionResponse(
+                workspace_id=workspace_id,
+                created_at_ms=ts,
+                expires_at_ms=expires_at_ms,
+            ),
+            evicted,
+        )
+
+    async def ensure_workspace(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId | None = None,
+        now_ms: int | None = None,
+        protected_workspace_ids: set[str] | None = None,
+    ) -> list[str]:
+        effective_ws = (
+            self.resolve_workspace_id(workspace_id, scenario_id)
+            if scenario_id is not None
+            else workspace_id
+        )
+        ts = self._resolve_now_ms(now_ms)
+        if (
+            effective_ws in self._seeded_workspaces
+            and (ts - self._last_touch_ms.get(effective_ws, 0)) < TOUCH_THROTTLE_MS
+        ):
+            return []
+
+        protected = set(protected_workspace_ids) if protected_workspace_ids is not None else set()
+        protected.add(effective_ws)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            if effective_ws not in self._seeded_workspaces:
+                products = await self._catalog_repo.list_products(session)
+                await self._seed_workspace_in_session(session, effective_ws, products, ts)
+                evicted = await self._evict_excess_in_session(session, protected)
+            else:
+                await self._upsert_workspace_row(session, effective_ws, ts)
+                evicted = []
+        self._seeded_workspaces.add(effective_ws)
+        self._last_touch_ms[effective_ws] = ts
+        if evicted:
+            self._clear_workspace_memory(evicted)
+        return evicted
+
+    async def purge_expired_workspaces(
+        self,
+        protected_workspace_ids: set[str] | None = None,
+        now_ms: int | None = None,
+    ) -> list[str]:
+        ts = self._resolve_now_ms(now_ms)
+        protected = set(RESERVED_WORKSPACE_IDS)
+        if protected_workspace_ids is not None:
+            protected.update(protected_workspace_ids)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            expired_rows = (
+                await session.execute(
+                    select(WorkspaceRow.workspace_id).where(WorkspaceRow.expires_at_ms <= ts)
+                )
+            ).scalars().all()
+            to_delete = [ws_id for ws_id in expired_rows if ws_id not in protected]
+            if to_delete:
+                await self._delete_workspace_rows(session, to_delete)
+        if to_delete:
+            self._clear_workspace_memory(to_delete)
+        return to_delete
 
     async def list_products(self) -> list[ProductSpec]:
         async with self._db.new_session() as session:
@@ -93,47 +336,82 @@ class InventoryRepository:
         async with self._write_lock, self._db.new_session() as session, session.begin():
             return await self._catalog_repo.update_image(session, sku_id, image_url, ts)
 
-    async def get_inventory(self, scenario_id: ScenarioId) -> list[SkuInventoryState]:
+    async def get_inventory(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> list[SkuInventoryState]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._inventory_repo.get_inventory(session, scenario_id)
+            return await self._inventory_repo.get_inventory(session, scenario_id, effective_ws)
 
-    async def get_inventory_map(self, scenario_id: ScenarioId) -> dict[str, SkuInventoryState]:
+    async def get_inventory_map(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> dict[str, SkuInventoryState]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._inventory_repo.get_inventory_map(session, scenario_id)
+            return await self._inventory_repo.get_inventory_map(session, scenario_id, effective_ws)
 
-    async def get_alerts(self, scenario_id: ScenarioId) -> list[ReconciliationAlert]:
+    async def get_alerts(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> list[ReconciliationAlert]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._alerts_repo.list_alerts(session, scenario_id)
+            return await self._alerts_repo.list_alerts(session, scenario_id, effective_ws)
 
-    async def get_metrics(self, scenario_id: ScenarioId) -> ABMetrics:
+    async def get_metrics(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> ABMetrics:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._metrics_repo.load_metrics(session, scenario_id)
+            return await self._metrics_repo.load_metrics(session, scenario_id, effective_ws)
 
-    async def get_seq(self, scenario_id: ScenarioId) -> int:
+    async def get_seq(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> int:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._inventory_repo.get_seq(session, scenario_id)
+            return await self._inventory_repo.get_seq(session, scenario_id, effective_ws)
 
     async def get_assignments(
         self,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> dict[str, tuple[AssignmentStatus, int | None]]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._inventory_repo.get_assignments(session, scenario_id)
+            return await self._inventory_repo.get_assignments(session, scenario_id, effective_ws)
 
-    async def get_misplaced_items(self, scenario_id: ScenarioId) -> list[MisplacedItem]:
+    async def get_misplaced_items(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> list[MisplacedItem]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._inventory_repo.get_misplaced_items(session, scenario_id)
+            return await self._inventory_repo.get_misplaced_items(
+                session, scenario_id, effective_ws
+            )
 
     async def get_snapshot_bundle(
         self,
         scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> tuple[
         int,
         list[SkuInventoryState],
@@ -142,56 +420,65 @@ class InventoryRepository:
         ABMetrics,
     ]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            seq = await self._inventory_repo.get_seq(session, scenario_id)
-            inventory = await self._inventory_repo.get_inventory(session, scenario_id)
-            alerts = await self._alerts_repo.list_alerts(session, scenario_id)
-            misplaced = await self._inventory_repo.get_misplaced_items(session, scenario_id)
-            metrics = await self._metrics_repo.load_metrics(session, scenario_id)
+            seq = await self._inventory_repo.get_seq(session, scenario_id, effective_ws)
+            inventory = await self._inventory_repo.get_inventory(session, scenario_id, effective_ws)
+            alerts = await self._alerts_repo.list_alerts(session, scenario_id, effective_ws)
+            misplaced = await self._inventory_repo.get_misplaced_items(
+                session, scenario_id, effective_ws
+            )
+            metrics = await self._metrics_repo.load_metrics(session, scenario_id, effective_ws)
             return (seq, inventory, alerts, misplaced, metrics)
 
     async def mark_misplaced_dispatched(
         self,
         scenario_id: ScenarioId,
         drop_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> MisplacedItem | None:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             return await self._inventory_repo.mark_misplaced_dispatched(
-                session, scenario_id, drop_id
+                session, scenario_id, drop_id, effective_ws
             )
 
     async def apply_event(
         self,
         event: StoreEventPayload,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> EventIngestResponse:
-        self._require_scenario(event.scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, event.scenario_id)
         ts = (
             now_ms
             if now_ms is not None
             else (event.timestamp_ms if event.timestamp_ms is not None else int(time.time() * 1000))
         )
         async with (
-            self._locks[event.scenario_id],
+            self._lock_for(effective_ws, event.scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
-            existing = await self._inventory_repo.get_processed_event(session, event.event_id)
+            existing = await self._inventory_repo.get_processed_event(
+                session, event.event_id, effective_ws
+            )
             if existing is not None:
                 return existing.model_copy(update={"deduplicated": True})
 
             product = await self._catalog_repo.require_product(session, event.sku_id)
             current = await self._inventory_repo.load_sku_state(
-                session, event.scenario_id, event.sku_id
+                session, event.scenario_id, event.sku_id, effective_ws
             )
-            scenario_settings = await self._settings_repo.get_settings(session, event.scenario_id)
+            scenario_settings = await self._settings_repo.get_settings(
+                session, event.scenario_id, effective_ws
+            )
             outcome = apply_store_event(
                 current=current,
                 event=event,
@@ -199,7 +486,9 @@ class InventoryRepository:
                 low_confidence_threshold=scenario_settings.low_confidence_threshold,
                 now_ms=ts,
             )
-            await self._inventory_repo.upsert_inventory_state(session, outcome.next_state)
+            await self._inventory_repo.upsert_inventory_state(
+                session, outcome.next_state, effective_ws
+            )
 
             if outcome.matched_pending_removals > 0:
                 consume_state = (
@@ -212,6 +501,7 @@ class InventoryRepository:
                     outcome.matched_pending_removals,
                     cart_id=event.cart_id,
                     lot_state=consume_state,
+                    workspace_id=effective_ws,
                 )
 
             if outcome.new_pending_removal_qty > 0:
@@ -227,6 +517,7 @@ class InventoryRepository:
                     expires_at_ms=expires_at_ms,
                     cart_id=event.cart_id,
                     lot_state="IN_CART",
+                    workspace_id=effective_ws,
                 )
 
             if event.event_type == "ITEM_MISPLACED":
@@ -241,6 +532,7 @@ class InventoryRepository:
                     now_ms=ts,
                     expires_at_ms=expires_at_ms,
                     drop_id=drop_id,
+                    workspace_id=effective_ws,
                 )
                 pos = event.position or Vec3(x=-1.2, y=0.0, z=3.8)
                 zone_id = event.found_zone_id or "DECOR-01"
@@ -255,6 +547,7 @@ class InventoryRepository:
                     position=pos,
                     quantity=event.quantity,
                     now_ms=ts,
+                    workspace_id=effective_ws,
                 )
             elif event.event_type == "MISPLACED_RECOVERED":
                 await self._inventory_repo.recover_misplaced_drop(
@@ -263,6 +556,7 @@ class InventoryRepository:
                     sku_id=event.sku_id,
                     drop_id=event.drop_id,
                     now_ms=ts,
+                    workspace_id=effective_ws,
                 )
 
             generated_alert: ReconciliationAlert | None = None
@@ -282,7 +576,7 @@ class InventoryRepository:
                     resolved_at_ms=None,
                     resolution_note=None,
                 )
-                await self._alerts_repo.insert_alert(session, generated_alert)
+                await self._alerts_repo.insert_alert(session, generated_alert, effective_ws)
 
             completed_via_replenish = (
                 event.event_type == "SHELF_REPLENISH"
@@ -290,11 +584,11 @@ class InventoryRepository:
             )
             if event.event_type in ("RESTOCK_COMPLETED", "SHELF_REPLENISH"):
                 existing_assign = await self._inventory_repo.get_assignment(
-                    session, event.scenario_id, event.sku_id
+                    session, event.scenario_id, event.sku_id, effective_ws
                 )
                 if outcome.next_state.observed_shelf_stock >= product.shelf_capacity:
                     await self._inventory_repo.delete_assignment(
-                        session, event.scenario_id, event.sku_id
+                        session, event.scenario_id, event.sku_id, effective_ws
                     )
                 elif (
                     event.event_type == "SHELF_REPLENISH"
@@ -302,7 +596,7 @@ class InventoryRepository:
                     and existing_assign[0] == "DISPATCHED"
                 ):
                     await self._inventory_repo.update_assignment_status(
-                        session, event.scenario_id, event.sku_id, "RESTOCKING"
+                        session, event.scenario_id, event.sku_id, "RESTOCKING", effective_ws
                     )
 
             restock_delta = (
@@ -313,11 +607,14 @@ class InventoryRepository:
                 await self._metrics_repo.increment(
                     session,
                     event.scenario_id,
+                    workspace_id=effective_ws,
                     completed_restocks=restock_delta,
                     erp_blind_stockouts=blind_delta,
                 )
 
-            next_seq = await self._inventory_repo.increment_seq(session, event.scenario_id)
+            next_seq = await self._inventory_repo.increment_seq(
+                session, event.scenario_id, effective_ws
+            )
             response = EventIngestResponse(
                 event_id=event.event_id,
                 deduplicated=False,
@@ -335,6 +632,7 @@ class InventoryRepository:
                 quantity=event.quantity,
                 response=response,
                 now_ms=ts,
+                workspace_id=effective_ws,
             )
             return response
 
@@ -345,27 +643,34 @@ class InventoryRepository:
         sku_id: str,
         quantity: int,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> tuple[bool, SkuInventoryState, int, bool]:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         event_id = f"checkout:{idempotency_key}:{sku_id}"
 
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             product = await self._catalog_repo.require_product(session, sku_id)
-            existing = await self._inventory_repo.get_processed_event(session, event_id)
+            existing = await self._inventory_repo.get_processed_event(
+                session, event_id, effective_ws
+            )
             if existing is not None:
                 current_state = await self._inventory_repo.load_sku_state(
-                    session, scenario_id, sku_id
+                    session, scenario_id, sku_id, effective_ws
                 )
-                current_seq = await self._inventory_repo.get_seq(session, scenario_id)
+                current_seq = await self._inventory_repo.get_seq(
+                    session, scenario_id, effective_ws
+                )
                 return (True, current_state, current_seq, True)
 
-            current = await self._inventory_repo.load_sku_state(session, scenario_id, sku_id)
+            current = await self._inventory_repo.load_sku_state(
+                session, scenario_id, sku_id, effective_ws
+            )
             if current.available_online >= quantity:
                 reserve_event = StoreEventPayload(
                     event_id=event_id,
@@ -383,8 +688,12 @@ class InventoryRepository:
                     low_confidence_threshold=self._catalog.low_confidence_threshold,
                     now_ms=ts,
                 )
-                await self._inventory_repo.upsert_inventory_state(session, outcome.next_state)
-                next_seq = await self._inventory_repo.increment_seq(session, scenario_id)
+                await self._inventory_repo.upsert_inventory_state(
+                    session, outcome.next_state, effective_ws
+                )
+                next_seq = await self._inventory_repo.increment_seq(
+                    session, scenario_id, effective_ws
+                )
                 ingest_response = EventIngestResponse(
                     event_id=event_id,
                     deduplicated=False,
@@ -402,6 +711,7 @@ class InventoryRepository:
                     quantity=quantity,
                     response=ingest_response,
                     now_ms=ts,
+                    workspace_id=effective_ws,
                 )
                 return (True, outcome.next_state, next_seq, False)
 
@@ -410,31 +720,35 @@ class InventoryRepository:
                 await self._metrics_repo.increment(
                     session,
                     scenario_id,
+                    workspace_id=effective_ws,
                     prevented_online_oversells=1,
                     erp_blind_stockouts=1,
                     erp_lost_revenue_clp=lost_revenue,
                 )
-            current_seq = await self._inventory_repo.get_seq(session, scenario_id)
+            current_seq = await self._inventory_repo.get_seq(session, scenario_id, effective_ws)
             return (False, current, current_seq, False)
 
     async def record_substitute_accepted(
         self,
         request: AcceptSubstituteRequest,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> AcceptSubstituteResponse:
-        self._require_scenario(request.scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, request.scenario_id)
         ts = self._resolve_now_ms(now_ms)
         event_id = f"sub:{request.order_id}:{request.substitute_sku_id}"
         saved_revenue = request.discounted_price_clp * request.quantity
 
         async with (
-            self._locks[request.scenario_id],
+            self._lock_for(effective_ws, request.scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             product = await self._catalog_repo.require_product(session, request.substitute_sku_id)
-            existing = await self._inventory_repo.get_processed_event(session, event_id)
+            existing = await self._inventory_repo.get_processed_event(
+                session, event_id, effective_ws
+            )
             if existing is not None:
                 return AcceptSubstituteResponse(
                     order_id=request.order_id,
@@ -449,6 +763,7 @@ class InventoryRepository:
                 session,
                 request.scenario_id,
                 request.substitute_sku_id,
+                effective_ws,
             )
             reserve_event = StoreEventPayload(
                 event_id=event_id,
@@ -466,14 +781,19 @@ class InventoryRepository:
                 low_confidence_threshold=self._catalog.low_confidence_threshold,
                 now_ms=ts,
             )
-            await self._inventory_repo.upsert_inventory_state(session, outcome.next_state)
+            await self._inventory_repo.upsert_inventory_state(
+                session, outcome.next_state, effective_ws
+            )
             await self._metrics_repo.increment(
                 session,
                 request.scenario_id,
+                workspace_id=effective_ws,
                 goodstock_rescued_sales=1,
                 goodstock_rescued_revenue_clp=saved_revenue,
             )
-            next_seq = await self._inventory_repo.increment_seq(session, request.scenario_id)
+            next_seq = await self._inventory_repo.increment_seq(
+                session, request.scenario_id, effective_ws
+            )
             ingest_response = EventIngestResponse(
                 event_id=event_id,
                 deduplicated=False,
@@ -491,6 +811,7 @@ class InventoryRepository:
                 quantity=request.quantity,
                 response=ingest_response,
                 now_ms=ts,
+                workspace_id=effective_ws,
             )
             return AcceptSubstituteResponse(
                 order_id=request.order_id,
@@ -506,22 +827,23 @@ class InventoryRepository:
         alert_id: str,
         request: AlertReviewRequest,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> tuple[ReconciliationAlert, SkuInventoryState, int]:
-        self._require_scenario(request.scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, request.scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[request.scenario_id],
+            self._lock_for(effective_ws, request.scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             alert_row = await self._alerts_repo.require_alert(
-                session, request.scenario_id, alert_id
+                session, request.scenario_id, alert_id, effective_ws
             )
             alert = alert_row.to_contract()
             product = await self._catalog_repo.require_product(session, alert.sku_id)
             current = await self._inventory_repo.load_sku_state(
-                session, request.scenario_id, alert.sku_id
+                session, request.scenario_id, alert.sku_id, effective_ws
             )
             next_state, resolved_alert = apply_human_alert_resolution(
                 current=current,
@@ -531,7 +853,7 @@ class InventoryRepository:
                 product=product,
                 now_ms=ts,
             )
-            await self._inventory_repo.upsert_inventory_state(session, next_state)
+            await self._inventory_repo.upsert_inventory_state(session, next_state, effective_ws)
             pending_reduced = current.pending_removals - next_state.pending_removals
             if pending_reduced > 0:
                 await self._inventory_repo.consume_pending_lots_fifo(
@@ -539,22 +861,26 @@ class InventoryRepository:
                     request.scenario_id,
                     alert.sku_id,
                     pending_reduced,
+                    workspace_id=effective_ws,
                 )
             alert_row.status = resolved_alert.status
             alert_row.resolved_at_ms = resolved_alert.resolved_at_ms
             alert_row.resolution_note = resolved_alert.resolution_note
-            next_seq = await self._inventory_repo.increment_seq(session, request.scenario_id)
+            next_seq = await self._inventory_repo.increment_seq(
+                session, request.scenario_id, effective_ws
+            )
             return (resolved_alert, next_state, next_seq)
 
     async def sweep_expired_removals(
         self,
         scenario_id: ScenarioId,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> list[ReconciliationAlert]:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
@@ -566,10 +892,11 @@ class InventoryRepository:
                 scenario_id=scenario_id,
                 products_by_sku=products_by_sku,
                 now_ms=ts,
+                workspace_id=effective_ws,
             )
             if not created_alerts:
                 return []
-            await self._inventory_repo.increment_seq(session, scenario_id)
+            await self._inventory_repo.increment_seq(session, scenario_id, effective_ws)
             return created_alerts
 
     async def update_engine_projections(
@@ -578,10 +905,11 @@ class InventoryRepository:
         estimated_carts: dict[str, float],
         stockout_probs: dict[str, float],
         engine_latency_ms: float,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
@@ -591,22 +919,25 @@ class InventoryRepository:
                 scenario_id=scenario_id,
                 estimated_carts=estimated_carts,
                 stockout_probs=stockout_probs,
+                workspace_id=effective_ws,
             )
             await self._metrics_repo.update_engine_latency(
                 session=session,
                 scenario_id=scenario_id,
                 engine_latency_ms=engine_latency_ms,
+                workspace_id=effective_ws,
             )
 
     async def reset_scenario(
         self,
         scenario_id: ScenarioId,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> ScenarioResetResponse:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
@@ -617,8 +948,11 @@ class InventoryRepository:
                 scenario_id=scenario_id,
                 products=products,
                 now_ms=ts,
+                workspace_id=effective_ws,
             )
-            next_seq = await self._inventory_repo.increment_seq(session, scenario_id)
+            next_seq = await self._inventory_repo.increment_seq(
+                session, scenario_id, effective_ws
+            )
             return ScenarioResetResponse(
                 scenario_id=scenario_id,
                 seq=next_seq,
@@ -630,19 +964,24 @@ class InventoryRepository:
         scenario_id: ScenarioId,
         sku_id: str,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> RestockDispatchResponse:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             await self._catalog_repo.require_product(session, sku_id)
-            existing = await self._inventory_repo.get_assignment(session, scenario_id, sku_id)
+            existing = await self._inventory_repo.get_assignment(
+                session, scenario_id, sku_id, effective_ws
+            )
             if existing is not None and existing[0] != "IDLE":
-                current_seq = await self._inventory_repo.get_seq(session, scenario_id)
+                current_seq = await self._inventory_repo.get_seq(
+                    session, scenario_id, effective_ws
+                )
                 return RestockDispatchResponse(
                     scenario_id=scenario_id,
                     sku_id=sku_id,
@@ -655,8 +994,11 @@ class InventoryRepository:
                 sku_id=sku_id,
                 status="DISPATCHED",
                 dispatched_at_ms=ts,
+                workspace_id=effective_ws,
             )
-            next_seq = await self._inventory_repo.increment_seq(session, scenario_id)
+            next_seq = await self._inventory_repo.increment_seq(
+                session, scenario_id, effective_ws
+            )
             return RestockDispatchResponse(
                 scenario_id=scenario_id,
                 sku_id=sku_id,
@@ -669,37 +1011,45 @@ class InventoryRepository:
         scenario_id: ScenarioId,
         sku_id: str,
         status: AssignmentStatus,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> int:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
-            existing = await self._inventory_repo.get_assignment(session, scenario_id, sku_id)
-            if existing is None and status != "IDLE":
-                return await self._inventory_repo.get_seq(session, scenario_id)
-            await self._inventory_repo.update_assignment_status(
-                session, scenario_id, sku_id, status
+            existing = await self._inventory_repo.get_assignment(
+                session, scenario_id, sku_id, effective_ws
             )
-            return await self._inventory_repo.increment_seq(session, scenario_id)
+            if existing is None and status != "IDLE":
+                return await self._inventory_repo.get_seq(session, scenario_id, effective_ws)
+            await self._inventory_repo.update_assignment_status(
+                session, scenario_id, sku_id, status, effective_ws
+            )
+            return await self._inventory_repo.increment_seq(session, scenario_id, effective_ws)
 
     async def cancel_restock_dispatch(
         self,
         scenario_id: ScenarioId,
         sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> RestockDispatchResponse:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
             await self._catalog_repo.require_product(session, sku_id)
-            await self._inventory_repo.delete_assignment(session, scenario_id, sku_id)
-            next_seq = await self._inventory_repo.increment_seq(session, scenario_id)
+            await self._inventory_repo.delete_assignment(
+                session, scenario_id, sku_id, effective_ws
+            )
+            next_seq = await self._inventory_repo.increment_seq(
+                session, scenario_id, effective_ws
+            )
             return RestockDispatchResponse(
                 scenario_id=scenario_id,
                 sku_id=sku_id,
@@ -707,63 +1057,82 @@ class InventoryRepository:
                 seq=next_seq,
             )
 
-    async def get_settings(self, scenario_id: ScenarioId) -> StoreSettings:
+    async def get_settings(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> StoreSettings:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._settings_repo.get_settings(session, scenario_id)
+            return await self._settings_repo.get_settings(session, scenario_id, effective_ws)
 
     async def update_settings(
         self,
         request: UpdateStoreSettingsRequest,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> StoreSettings:
-        self._require_scenario(request.scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, request.scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[request.scenario_id],
+            self._lock_for(effective_ws, request.scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
-            return await self._settings_repo.update_settings(session, request, ts)
+            return await self._settings_repo.update_settings(
+                session, request, ts, effective_ws
+            )
 
-    async def get_metrics_history(self, scenario_id: ScenarioId) -> list[MetricsHistoryPoint]:
+    async def get_metrics_history(
+        self,
+        scenario_id: ScenarioId,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> list[MetricsHistoryPoint]:
         self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._metrics_repo.list_history(session, scenario_id)
+            return await self._metrics_repo.list_history(session, scenario_id, effective_ws)
 
     async def record_metrics_snapshot(
         self,
         scenario_id: ScenarioId,
         total_cbar_clp: int,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
-        self._require_scenario(scenario_id)
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with (
-            self._locks[scenario_id],
+            self._lock_for(effective_ws, scenario_id),
             self._write_lock,
             self._db.new_session() as session,
             session.begin(),
         ):
-            current_seq = await self._inventory_repo.get_seq(session, scenario_id)
+            current_seq = await self._inventory_repo.get_seq(session, scenario_id, effective_ws)
             await self._metrics_repo.record_snapshot(
                 session=session,
                 scenario_id=scenario_id,
                 seq=current_seq,
                 total_cbar_clp=total_cbar_clp,
                 now_ms=ts,
+                workspace_id=effective_ws,
             )
 
-    async def get_session(self) -> OperatorSession:
+    async def get_session(
+        self,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> OperatorSession:
         async with self._db.new_session() as session:
-            return await self._settings_repo.get_session(session)
+            return await self._settings_repo.get_session(session, workspace_id)
 
     async def update_session(
         self,
         request: UpdateSessionRequest,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> OperatorSession:
         ts = self._resolve_now_ms(now_ms)
         async with self._write_lock, self._db.new_session() as session, session.begin():
-            return await self._settings_repo.update_session(session, request, ts)
+            return await self._settings_repo.update_session(session, request, ts, workspace_id)

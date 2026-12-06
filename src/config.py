@@ -1,7 +1,12 @@
 from pathlib import Path
+from typing import Final
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_WORKSPACE_ID: Final[str] = "default"
+SHARED_LIVE_CAMERA_WORKSPACE_ID: Final[str] = "shared"
+WORKSPACE_HEADER_NAME: Final[str] = "X-GoodStock-Session"
 
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
     "https://goodstock.up.railway.app",
@@ -29,6 +34,14 @@ class AppSettings(BaseSettings):
         validation_alias="GOODSTOCK_LIVE_CAMERA_TTL_MS",
     )
     force_live_camera: bool = Field(default=False, validation_alias="GOODSTOCK_FORCE_LIVE_CAMERA")
+    workspace_ttl_seconds: int = Field(
+        default=3600,
+        validation_alias="GOODSTOCK_WORKSPACE_TTL_SECONDS",
+    )
+    max_workspaces: int = Field(
+        default=100,
+        validation_alias="GOODSTOCK_MAX_WORKSPACES",
+    )
     gemini_api_key: str | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY")
     log_level: str = Field(default="INFO", validation_alias="GOODSTOCK_LOG_LEVEL")
@@ -51,6 +64,34 @@ class AppSettings(BaseSettings):
     @classmethod
     def _clamp_live_camera_ttl(cls, value: int) -> int:
         return max(1_000, value)
+
+    @field_validator("workspace_ttl_seconds", mode="before")
+    @classmethod
+    def _coerce_workspace_ttl(cls, value: object) -> int:
+        if isinstance(value, bool):
+            return 3600
+        if isinstance(value, int):
+            return max(60, value)
+        if isinstance(value, str):
+            try:
+                return max(60, int(value.strip()))
+            except ValueError:
+                return 3600
+        return 3600
+
+    @field_validator("max_workspaces", mode="before")
+    @classmethod
+    def _coerce_max_workspaces(cls, value: object) -> int:
+        if isinstance(value, bool):
+            return 100
+        if isinstance(value, int):
+            return max(5, value)
+        if isinstance(value, str):
+            try:
+                return max(5, int(value.strip()))
+            except ValueError:
+                return 100
+        return 100
 
     def resolve_db_path(self, override: Path | str | None = None) -> Path:
         if override is not None:

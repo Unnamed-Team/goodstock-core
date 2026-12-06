@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery
+from src.api.dependencies import RuntimeDep, ScenarioQuery, WorkspaceIdDep
 from src.domain.schemas import ApiErrorResponse, EventIngestResponse
 from src.gen.contracts import (
     ActiveShopperCart,
@@ -25,9 +25,11 @@ router = APIRouter()
 )
 async def get_inventory(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[SkuInventoryState]:
-    return await runtime.repo.get_inventory(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_inventory(scenario_id, effective_ws)
 
 
 @router.get(
@@ -43,9 +45,11 @@ async def get_inventory(
 )
 async def get_misplaced_items(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[MisplacedItem]:
-    return await runtime.repo.get_misplaced_items(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_misplaced_items(scenario_id, effective_ws)
 
 
 @router.get(
@@ -61,9 +65,11 @@ async def get_misplaced_items(
 )
 async def get_active_carts(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> list[ActiveShopperCart]:
-    return list(runtime.shopper_sim.active_carts.get(scenario_id, []))
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return runtime.shopper_sim.get_active_carts(scenario_id, effective_ws)
 
 
 @router.post(
@@ -89,13 +95,16 @@ async def get_active_carts(
 )
 async def ingest_event(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     payload: StoreEventPayload,
 ) -> EventIngestResponse:
     if payload.scenario_id == "live_camera":
         runtime.mark_live_camera_signal()
-    response = await runtime.repo.apply_event(payload)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    response = await runtime.repo.apply_event(payload, workspace_id=effective_ws)
     if not response.deduplicated:
         await runtime.recompute_and_broadcast(
+            effective_ws,
             payload.scenario_id,
             "INVENTORY_UPDATED",
             ack_event_id=payload.event_id,

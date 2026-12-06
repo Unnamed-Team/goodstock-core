@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery
+from src.api.dependencies import RuntimeDep, ScenarioQuery, WorkspaceIdDep
 from src.domain.schemas import (
     ApiErrorResponse,
     OperatorSession,
@@ -25,9 +25,11 @@ router = APIRouter()
 )
 async def get_store_settings(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     scenario_id: ScenarioQuery = "sim_lider",
 ) -> StoreSettings:
-    return await runtime.repo.get_settings(scenario_id)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, scenario_id)
+    return await runtime.repo.get_settings(scenario_id, effective_ws)
 
 
 @router.put(
@@ -43,9 +45,11 @@ async def get_store_settings(
 )
 async def put_store_settings(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     payload: UpdateStoreSettingsRequest,
 ) -> StoreSettings:
-    return await runtime.repo.update_settings(payload)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
+    return await runtime.repo.update_settings(payload, workspace_id=effective_ws)
 
 
 @router.get(
@@ -56,8 +60,12 @@ async def put_store_settings(
     summary="get_operator_session",
     description="read_only; returns persisted active operator name, role, and branch",
 )
-async def get_operator_session(runtime: RuntimeDep) -> OperatorSession:
-    return await runtime.repo.get_session()
+async def get_operator_session(
+    runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
+) -> OperatorSession:
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id)
+    return await runtime.repo.get_session(effective_ws)
 
 
 @router.put(
@@ -70,6 +78,8 @@ async def get_operator_session(runtime: RuntimeDep) -> OperatorSession:
 )
 async def put_operator_session(
     runtime: RuntimeDep,
+    workspace_id: WorkspaceIdDep,
     payload: UpdateSessionRequest,
 ) -> OperatorSession:
-    return await runtime.repo.update_session(payload)
+    effective_ws = await runtime.ensure_workspace_ready(workspace_id)
+    return await runtime.repo.update_session(payload, workspace_id=effective_ws)

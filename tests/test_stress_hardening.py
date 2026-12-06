@@ -21,16 +21,16 @@ from src.gen.contracts import (
     WsEnvelope,
     WsInboundTelemetry,
 )
-from src.storage.sqlite_repo import SqliteInventoryRepository
+from src.storage.repository import InventoryRepository
 
 CONTRACTS_DIR: Path = Path(__file__).resolve().parents[2] / "contracts"
 
 
 async def test_50_concurrent_checkouts_strict_no_oversell(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-PAN-COMPLETO"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
     deplete_qty = initial.available_online - 5
     assert deplete_qty > 0
 
@@ -47,7 +47,7 @@ async def test_50_concurrent_checkouts_strict_no_oversell(
         now_ms=1_000_000,
     )
 
-    pre_state = repo.get_inventory_map("sim_lider")[sku_id]
+    pre_state = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert pre_state.available_online == 5
     accounting_before = pre_state.accounting_stock
 
@@ -70,14 +70,14 @@ async def test_50_concurrent_checkouts_strict_no_oversell(
     assert len(rejected) == 45
     assert all(res[3] is False for res in succeeded)
 
-    final_state = repo.get_inventory_map("sim_lider")[sku_id]
+    final_state = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert final_state.available_online == 0
     assert final_state.active_reservations == deplete_qty + 5
     assert final_state.accounting_stock == accounting_before
     assert final_state.observed_shelf_stock >= 0
     assert final_state.accounting_stock >= 0
 
-    metrics = repo.get_metrics("sim_lider")
+    metrics = await repo.get_metrics("sim_lider")
     assert metrics.prevented_online_oversells >= 45
 
 
@@ -175,7 +175,7 @@ async def test_50_concurrent_http_checkouts_with_rescue_offers(
 
 async def test_llm_network_outage_concurrent_ram_fallback_under_2ms(
     catalog: CatalogContract,
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
@@ -183,7 +183,7 @@ async def test_llm_network_outage_concurrent_ram_fallback_under_2ms(
     def _fail_connect(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("network down")
 
-    inventory_map = repo.get_inventory_map("sim_lider")
+    inventory_map = await repo.get_inventory_map("sim_lider")
     inventory_map["SKU-PAN-COMPLETO"] = inventory_map["SKU-PAN-COMPLETO"].model_copy(
         update={"available_online": 0, "observed_shelf_stock": 0}
     )

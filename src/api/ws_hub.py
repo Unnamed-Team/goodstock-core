@@ -1,11 +1,13 @@
 import asyncio
+import logging
 
 import msgpack
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from src.gen.contracts import ScenarioId, WsEnvelope
 
 SCENARIO_IDS: tuple[ScenarioId, ...] = ("sim_lider", "live_camera")
+logger = logging.getLogger(__name__)
 
 
 class MessagePackWsHub:
@@ -53,7 +55,12 @@ class MessagePackWsHub:
         for websocket in targets:
             try:
                 await websocket.send_bytes(payload)
-            except Exception:
+            except (WebSocketDisconnect, RuntimeError, OSError) as exc:
+                logger.warning(
+                    "Removing disconnected WebSocket from scenario=%s during broadcast: %s",
+                    envelope.scenario_id,
+                    exc,
+                )
                 stale.append(websocket)
         if stale:
             async with self._lock:

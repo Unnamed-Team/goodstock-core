@@ -4,14 +4,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.gen.contracts import StoreEventPayload
-from src.storage.sqlite_repo import SqliteInventoryRepository
+from src.storage.repository import InventoryRepository
 
 
 async def test_20_concurrent_checkout_reservations_for_last_unit(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-PAN-COMPLETO"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
     deplete_qty = initial.available_online - 1
 
     await repo.apply_event(
@@ -26,7 +26,7 @@ async def test_20_concurrent_checkout_reservations_for_last_unit(
         ),
         now_ms=1_000_000,
     )
-    pre_state = repo.get_inventory_map("sim_lider")[sku_id]
+    pre_state = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert pre_state.available_online == 1
 
     results = await asyncio.gather(
@@ -48,7 +48,7 @@ async def test_20_concurrent_checkout_reservations_for_last_unit(
     assert len(rejected) == 19
     assert succeeded[0][3] is False
 
-    final_state = repo.get_inventory_map("sim_lider")[sku_id]
+    final_state = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert final_state.available_online == 0
     assert final_state.active_reservations == deplete_qty + 1
     assert final_state.available_online >= 0
@@ -57,10 +57,10 @@ async def test_20_concurrent_checkout_reservations_for_last_unit(
 
 
 async def test_duplicate_event_id_replay_sequential_and_concurrent(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-LECHE-COLUN"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     sequential_event = StoreEventPayload(
         event_id="evt-dup-seq-001",
@@ -77,7 +77,7 @@ async def test_duplicate_event_id_replay_sequential_and_concurrent(
     assert first.deduplicated is False
     assert second.deduplicated is True
     assert second.seq == first.seq
-    after_seq = repo.get_inventory_map("sim_lider")[sku_id]
+    after_seq = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert after_seq.observed_shelf_stock == initial.observed_shelf_stock - 2
     assert after_seq.pending_removals == 2
     assert after_seq.available_online == initial.available_online - 2
@@ -99,17 +99,17 @@ async def test_duplicate_event_id_replay_sequential_and_concurrent(
     assert fresh_count == 1
     assert dedup_count == 9
 
-    after_conc = repo.get_inventory_map("sim_lider")[sku_id]
+    after_conc = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert after_conc.observed_shelf_stock == initial.observed_shelf_stock - 5
     assert after_conc.pending_removals == 5
     assert after_conc.available_online == initial.available_online - 5
 
 
 async def test_duplicate_idempotency_key_checkout_replay_repo(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-BEBIDA-COLA"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
     idem_key = "idem-checkout-fixed-001"
 
     first_reserved, first_state, first_seq, first_dedup = await repo.reserve_checkout_item(
@@ -148,7 +148,7 @@ async def test_duplicate_idempotency_key_checkout_replay_repo(
     )
     assert all(res[0] is True and res[3] is True for res in concurrent_replays)
 
-    final_state = repo.get_inventory_map("sim_lider")[sku_id]
+    final_state = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert final_state.active_reservations == 3
     assert final_state.available_online == initial.available_online - 3
 

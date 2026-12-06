@@ -4,7 +4,7 @@ from src.gen.contracts import (
     ScenarioId,
     StoreEventPayload,
 )
-from src.storage.sqlite_repo import SqliteInventoryRepository
+from src.storage.repository import InventoryRepository
 
 FORBIDDEN_ACCUSATORY_TERMS: tuple[str, ...] = (
     "robo",
@@ -38,10 +38,10 @@ def _make_event(
 
 
 async def test_case1_no_double_discount_on_physical_purchase(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-PAN-COMPLETO"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     removal_res = await repo.apply_event(
         _make_event("evt-c1-rem", sku_id, "SHELF_REMOVAL", 3, timestamp_ms=1_000_000),
@@ -66,10 +66,10 @@ async def test_case1_no_double_discount_on_physical_purchase(
 
 
 async def test_case2_no_double_discount_on_online_order(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-VIENESA-5UN"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     reserve_res = await repo.apply_event(
         _make_event("evt-c2-res", sku_id, "ORDER_RESERVED", 4, timestamp_ms=1_000_000),
@@ -95,10 +95,10 @@ async def test_case2_no_double_discount_on_online_order(
 
 
 async def test_case3_shelf_return_releases_availability(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-PALTA-HASS"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     rem_res = await repo.apply_event(
         _make_event("evt-c3-rem", sku_id, "SHELF_REMOVAL", 2, timestamp_ms=1_000_000),
@@ -119,10 +119,10 @@ async def test_case3_shelf_return_releases_availability(
 
 
 async def test_case3_order_cancellation_releases_availability(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
 ) -> None:
     sku_id = "SKU-TOMATE-GRANEL"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     res_out = await repo.apply_event(
         _make_event("evt-c3-ores", sku_id, "ORDER_RESERVED", 3, timestamp_ms=1_000_000),
@@ -142,11 +142,11 @@ async def test_case3_order_cancellation_releases_availability(
 
 
 async def test_case4_expired_removal_window_alert_and_approve_adjustment(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
     catalog: CatalogContract,
 ) -> None:
     sku_id = "SKU-MAYO-KRAFT"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
     start_ms = 1_000_000
     expired_ms = start_ms + catalog.reconciliation_window_seconds * 1000 + 1_000
 
@@ -167,7 +167,7 @@ async def test_case4_expired_removal_window_alert_and_approve_adjustment(
     for term in FORBIDDEN_ACCUSATORY_TERMS:
         assert term not in lowered_message
 
-    after_sweep = repo.get_inventory_map("sim_lider")[sku_id]
+    after_sweep = (await repo.get_inventory_map("sim_lider"))[sku_id]
     assert after_sweep.accounting_stock == initial.accounting_stock
     assert after_sweep.erp_stock == initial.erp_stock
     assert after_sweep.pending_removals == 2
@@ -195,13 +195,13 @@ async def test_case4_expired_removal_window_alert_and_approve_adjustment(
 
 
 async def test_case4_human_review_mark_returned_and_dismiss(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
     catalog: CatalogContract,
 ) -> None:
     sku_return = "SKU-KETCHUP-JB"
     sku_dismiss = "SKU-QUESO-RALLADO"
-    init_return = repo.get_inventory_map("sim_lider")[sku_return]
-    init_dismiss = repo.get_inventory_map("sim_lider")[sku_dismiss]
+    init_return = (await repo.get_inventory_map("sim_lider"))[sku_return]
+    init_dismiss = (await repo.get_inventory_map("sim_lider"))[sku_dismiss]
     start_ms = 1_000_000
     expired_ms = start_ms + catalog.reconciliation_window_seconds * 1000 + 2_000
 
@@ -254,13 +254,13 @@ async def test_case4_human_review_mark_returned_and_dismiss(
 
 
 async def test_scenario_isolation_sim_lider_does_not_affect_live_camera(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
     catalog: CatalogContract,
 ) -> None:
-    live_inventory_before = repo.get_inventory("live_camera")
-    live_alerts_before = repo.get_alerts("live_camera")
-    live_metrics_before = repo.get_metrics("live_camera")
-    live_seq_before = repo.get_seq("live_camera")
+    live_inventory_before = await repo.get_inventory("live_camera")
+    live_alerts_before = await repo.get_alerts("live_camera")
+    live_metrics_before = await repo.get_metrics("live_camera")
+    live_seq_before = await repo.get_seq("live_camera")
 
     await repo.apply_event(
         _make_event("iso-rem-1", "SKU-PAN-COMPLETO", "SHELF_REMOVAL", 5, timestamp_ms=1_000_000),
@@ -296,28 +296,28 @@ async def test_scenario_isolation_sim_lider_does_not_affect_live_camera(
         now_ms=1_000_000 + catalog.reconciliation_window_seconds * 1000 + 5_000,
     )
 
-    assert repo.get_inventory("live_camera") == live_inventory_before
-    assert repo.get_alerts("live_camera") == live_alerts_before
-    assert repo.get_metrics("live_camera") == live_metrics_before
-    assert repo.get_seq("live_camera") == live_seq_before
+    assert await repo.get_inventory("live_camera") == live_inventory_before
+    assert await repo.get_alerts("live_camera") == live_alerts_before
+    assert await repo.get_metrics("live_camera") == live_metrics_before
+    assert await repo.get_seq("live_camera") == live_seq_before
 
     await repo.reset_scenario("sim_lider", now_ms=2_000_000)
 
-    assert repo.get_inventory("live_camera") == live_inventory_before
-    assert repo.get_alerts("live_camera") == live_alerts_before
-    assert repo.get_metrics("live_camera") == live_metrics_before
-    assert repo.get_seq("live_camera") == live_seq_before
+    assert await repo.get_inventory("live_camera") == live_inventory_before
+    assert await repo.get_alerts("live_camera") == live_alerts_before
+    assert await repo.get_metrics("live_camera") == live_metrics_before
+    assert await repo.get_seq("live_camera") == live_seq_before
 
 
 async def test_captive_cart_misplaced_drop_pos_sale_and_recovery_invariants(
-    repo: SqliteInventoryRepository,
+    repo: InventoryRepository,
     catalog: CatalogContract,
 ) -> None:
     from src.engine.dark_inventory import ParticleFilterEngine
     from src.gen.contracts import Vec3
 
     sku_id = "SKU-LECHE-COLUN"
-    initial = repo.get_inventory_map("sim_lider")[sku_id]
+    initial = (await repo.get_inventory_map("sim_lider"))[sku_id]
 
     rem_res = await repo.apply_event(
         StoreEventPayload(
@@ -360,7 +360,7 @@ async def test_captive_cart_misplaced_drop_pos_sale_and_recovery_invariants(
     assert drop_res.state.pending_removals == 3
     assert drop_res.state.accounting_stock == initial.accounting_stock
 
-    misplaced_list = repo.get_misplaced_items("sim_lider")
+    misplaced_list = await repo.get_misplaced_items("sim_lider")
     assert len(misplaced_list) == 1
     assert misplaced_list[0].drop_id == "drop-test-1"
     assert misplaced_list[0].status == "MISPLACED"
@@ -426,4 +426,4 @@ async def test_captive_cart_misplaced_drop_pos_sale_and_recovery_invariants(
     assert rec_res.state.misplaced_qty == 0
     assert rec_res.state.pending_removals == 0
     assert rec_res.state.observed_shelf_stock == initial.observed_shelf_stock - 2
-    assert repo.get_misplaced_items("sim_lider") == []
+    assert await repo.get_misplaced_items("sim_lider") == []

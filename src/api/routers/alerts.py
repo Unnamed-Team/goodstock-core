@@ -1,0 +1,60 @@
+from fastapi import APIRouter
+
+from src.api.dependencies import AlertPath, RuntimeDep, ScenarioQuery
+from src.domain.schemas import ApiErrorResponse
+from src.gen.contracts import AlertReviewRequest, ReconciliationAlert
+
+router = APIRouter()
+
+
+@router.get(
+    "/api/alerts",
+    response_model=list[ReconciliationAlert],
+    tags=["alerts"],
+    operation_id="list_reconciliation_alerts",
+    summary="list_reconciliation_alerts",
+    description="read_only; returns reconciliation alerts ordered newest first",
+    responses={
+        404: {"model": ApiErrorResponse, "description": "error_code:SCENARIO_NOT_FOUND"},
+    },
+)
+async def get_alerts(
+    runtime: RuntimeDep,
+    scenario_id: ScenarioQuery = "sim_lider",
+) -> list[ReconciliationAlert]:
+    return await runtime.repo.get_alerts(scenario_id)
+
+
+@router.post(
+    "/api/alerts/{alert_id}/review",
+    response_model=ReconciliationAlert,
+    tags=["alerts"],
+    operation_id="review_reconciliation_alert",
+    summary="resolve_reconciliation_alert",
+    description=(
+        "mutates:alert_status+inventory_state; "
+        "side_effects=recompute_engine+ws_broadcast(ALERT_UPDATED)"
+    ),
+    responses={
+        404: {
+            "model": ApiErrorResponse,
+            "description": "error_code:ALERT_NOT_FOUND|SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
+        },
+        409: {
+            "model": ApiErrorResponse,
+            "description": "error_code:ALERT_ALREADY_RESOLVED",
+        },
+        422: {
+            "model": ApiErrorResponse,
+            "description": "error_code:INVALID_STATE_TRANSITION|VALIDATION_ERROR",
+        },
+    },
+)
+async def review_alert(
+    runtime: RuntimeDep,
+    alert_id: AlertPath,
+    payload: AlertReviewRequest,
+) -> ReconciliationAlert:
+    alert, _state, _seq = await runtime.repo.review_alert(alert_id, payload)
+    await runtime.recompute_and_broadcast(payload.scenario_id, "ALERT_UPDATED")
+    return alert

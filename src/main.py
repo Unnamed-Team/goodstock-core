@@ -1,15 +1,17 @@
-import os
-
 import uvicorn
+
+from src.config import AppSettings
+from src.logging_config import configure_logging
 
 
 def main() -> None:
-    port = int(os.environ.get("PORT", "7860"))
+    settings = AppSettings()
+    configure_logging(settings.log_level)
     uvicorn.run(
         "src.api.http_app:create_app",
         factory=True,
         host="0.0.0.0",
-        port=port,
+        port=settings.port,
         workers=1,
     )
 

@@ -3,13 +3,17 @@ name = "goodstock-core"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "aiosqlite>=0.22.1",
+    "alembic>=1.20.1",
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
     "msgpack>=1.2.4",
     "numpy>=2.5.5",
     "orjson>=3.13.0",
     "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
     "scipy>=1.18.1",
+    "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn[standard]>=0.55.0",
     "websockets>=17.4",
 ]

@@ -1,3 +1,4 @@
-from src.storage.sqlite_repo import SqliteInventoryRepository
+from src.storage.database import DatabaseManager
+from src.storage.repository import InventoryRepository
 
-__all__ = ["SqliteInventoryRepository"]
+__all__ = ["DatabaseManager", "InventoryRepository"]

@@ -7,9 +7,14 @@ from fastapi import FastAPI
 
 from src.api.http_app import create_app
 from src.gen.contracts import CatalogContract, StoreAnchorsContract
-from src.storage.sqlite_repo import SqliteInventoryRepository
+from src.storage.repository import InventoryRepository
 
 CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts"
+
+
+@pytest.fixture(autouse=True)
+def _disable_shopper_sim_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOODSTOCK_ENABLE_SHOPPER_SIM", "0")
 
 
 @pytest.fixture
@@ -30,8 +35,8 @@ def anchors() -> StoreAnchorsContract:
 async def repo(
     tmp_path: Path,
     catalog: CatalogContract,
-) -> AsyncIterator[SqliteInventoryRepository]:
-    repository = SqliteInventoryRepository(
+) -> AsyncIterator[InventoryRepository]:
+    repository = InventoryRepository(
         db_path=tmp_path / "test_goodstock.db",
         catalog=catalog,
     )

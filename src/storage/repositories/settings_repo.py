@@ -21,7 +21,7 @@ class SettingsRepository:
             scenario_id=scenario_id,
             reconciliation_window_seconds=self._catalog.reconciliation_window_seconds,
             low_confidence_threshold=self._catalog.low_confidence_threshold,
-            shopper_sim_enabled=False,
+            shopper_sim_enabled=scenario_id == "sim_lider",
             updated_at_ms=0,
         )
 

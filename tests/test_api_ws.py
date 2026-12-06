@@ -513,7 +513,7 @@ def test_settings_metrics_history_and_session_roundtrip(
     with _make_client(tmp_path, monkeypatch) as client:
         settings_resp = client.get("/api/settings", params={"scenario_id": "sim_lider"})
         assert settings_resp.status_code == 200
-        assert settings_resp.json()["shopper_sim_enabled"] is False
+        assert settings_resp.json()["shopper_sim_enabled"] is True
 
         upd_settings = client.put(
             "/api/settings",
@@ -521,12 +521,12 @@ def test_settings_metrics_history_and_session_roundtrip(
                 "scenario_id": "sim_lider",
                 "reconciliation_window_seconds": 90,
                 "low_confidence_threshold": 0.72,
-                "shopper_sim_enabled": True,
+                "shopper_sim_enabled": False,
             },
         )
         assert upd_settings.status_code == 200
         assert upd_settings.json()["reconciliation_window_seconds"] == 90
-        assert upd_settings.json()["shopper_sim_enabled"] is True
+        assert upd_settings.json()["shopper_sim_enabled"] is False
 
         hist_resp = client.get("/api/metrics/history", params={"scenario_id": "sim_lider"})
         assert hist_resp.status_code == 200

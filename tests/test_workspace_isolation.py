@@ -95,7 +95,7 @@ def test_workspaces_isolate_inventory_tasks_settings_and_session(
                 "scenario_id": "sim_lider",
                 "reconciliation_window_seconds": 120,
                 "low_confidence_threshold": 0.72,
-                "shopper_sim_enabled": True,
+                "shopper_sim_enabled": False,
             },
         )
         assert put_settings_resp.status_code == 200
@@ -106,9 +106,9 @@ def test_workspaces_isolate_inventory_tasks_settings_and_session(
             client.get("/api/settings", headers=headers_b).json()
         )
         assert settings_a.reconciliation_window_seconds == 120
-        assert settings_a.shopper_sim_enabled is True
+        assert settings_a.shopper_sim_enabled is False
         assert settings_b.reconciliation_window_seconds != 120
-        assert settings_b.shopper_sim_enabled is False
+        assert settings_b.shopper_sim_enabled is True
 
         put_session_resp = client.put(
             "/api/session",

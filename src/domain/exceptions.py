@@ -275,3 +275,27 @@ class InsufficientRolePermissionError(GoodStockDomainError):
         self.capability = capability
         self.current_role = current_role
         self.access_state = access_state
+
+
+class McpUnauthorizedError(GoodStockDomainError):
+    def __init__(
+        self,
+        message: str = "Token de acceso MCP inválido o ausente.",
+    ) -> None:
+        super().__init__(
+            message,
+            error_code="MCP_UNAUTHORIZED",
+            status_code=401,
+        )
+
+
+class McpDisabledError(GoodStockDomainError):
+    def __init__(
+        self,
+        message: str = "El servidor MCP de esta tienda se encuentra en pausa.",
+    ) -> None:
+        super().__init__(
+            message,
+            error_code="MCP_DISABLED",
+            status_code=403,
+        )

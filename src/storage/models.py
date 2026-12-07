@@ -13,12 +13,22 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from src.domain.mcp_policy import (
+    McpPermissions,
+    default_mcp_permissions,
+    summarize_active_mcp_tools,
+)
 from src.domain.permissions import (
     OperatorRole,
     resolve_access_state,
     resolve_capabilities,
 )
-from src.domain.schemas import MetricsHistoryPoint, OperatorSession, StoreSettings
+from src.domain.schemas import (
+    McpConfigResponse,
+    MetricsHistoryPoint,
+    OperatorSession,
+    StoreSettings,
+)
 from src.gen.contracts import (
     ABMetrics,
     AlertKind,
@@ -449,5 +459,45 @@ class OperatorSessionRow(Base):
             active=active,
             access_state=resolve_access_state(role, active),
             capabilities=resolve_capabilities(role, active),
+            updated_at_ms=self.updated_at_ms,
+        )
+
+
+class McpWorkspaceConfigRow(Base):
+    __tablename__ = "mcp_workspace_configs"
+    __table_args__ = (
+        Index(
+            "idx_mcp_configs_token_hash",
+            "token_hash",
+            unique=True,
+            sqlite_where=text("token_hash IS NOT NULL"),
+        ),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("1"))
+    token_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_prefix: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_created_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_used_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_calls: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    permissions_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    def to_schema(self) -> McpConfigResponse:
+        try:
+            permissions = McpPermissions.model_validate_json(self.permissions_json)
+        except ValueError:
+            permissions = default_mcp_permissions()
+        return McpConfigResponse(
+            workspace_id=self.workspace_id,
+            enabled=bool(self.enabled),
+            has_token=self.token_hash is not None,
+            token_prefix=self.token_prefix,
+            token_created_at_ms=self.token_created_at_ms,
+            last_used_at_ms=self.last_used_at_ms,
+            total_calls=self.total_calls,
+            permissions=permissions,
+            active_tools=summarize_active_mcp_tools(permissions),
             updated_at_ms=self.updated_at_ms,
         )

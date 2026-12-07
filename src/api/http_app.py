@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from src.api.dependencies import GoodStockRuntime
 from src.api.openapi import attach_contract_schemas
@@ -15,6 +16,7 @@ from src.api.routers import (
     catalog,
     health,
     inventory,
+    mcp_admin,
     media,
     metrics,
     restock,
@@ -39,6 +41,7 @@ from src.engine.rescue_agent import CheckoutRescueAgent
 from src.engine.restock_optimizer import RestockOptimizer
 from src.gen.contracts import CatalogContract, StoreAnchorsContract
 from src.logging_config import configure_logging
+from src.mcp.server import GoodStockMcpHub
 from src.storage.media_storage import LocalVolumeMediaStorage
 from src.storage.repository import InventoryRepository
 
@@ -106,6 +109,7 @@ def create_app(
         rescue_agent=rescue_agent,
         ws_hub=ws_hub,
     )
+    mcp_hub = GoodStockMcpHub(runtime=runtime)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -127,7 +131,8 @@ def create_app(
         )
         gc_task = asyncio.create_task(runtime.run_workspace_gc_loop())
         try:
-            yield
+            async with mcp_hub.session_manager.run():
+                yield
         finally:
             for bg_task in (gc_task, sweeper_task, shopper_task):
                 if bg_task is not None:
@@ -147,6 +152,7 @@ def create_app(
         {"name": "scenarios", "description": "scenario_reset_and_synthetic_rush"},
         {"name": "settings", "description": "scenario_thresholds_and_sim_controls"},
         {"name": "session", "description": "operator_session_and_anonymous_workspaces"},
+        {"name": "mcp", "description": "mcp_server_tokens_and_module_permissions"},
     ]
 
     app = FastAPI(
@@ -163,13 +169,22 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.runtime = runtime
+    app.state.mcp_hub = mcp_hub
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=runtime.allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Idempotency-Key", WORKSPACE_HEADER_NAME],
+        allow_headers=[
+            "Content-Type",
+            "Idempotency-Key",
+            "Authorization",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            WORKSPACE_HEADER_NAME,
+        ],
+        expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
     )
 
     @app.middleware("http")
@@ -186,7 +201,7 @@ def create_app(
             "camera=(), microphone=(), geolocation=()",
         )
         response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or request.url.path.startswith("/mcp"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
@@ -215,8 +230,25 @@ def create_app(
     app.include_router(scenarios.router)
     app.include_router(metrics.router)
     app.include_router(settings_router.router)
+    app.include_router(mcp_admin.router)
     app.include_router(workspaces.router)
     app.include_router(ws.router)
+    app.router.routes.append(
+        Route(
+            "/mcp",
+            mcp_hub,
+            methods=["GET", "POST", "DELETE"],
+            include_in_schema=False,
+        )
+    )
+    app.router.routes.append(
+        Route(
+            "/mcp/",
+            mcp_hub,
+            methods=["GET", "POST", "DELETE"],
+            include_in_schema=False,
+        )
+    )
 
     attach_contract_schemas(app)
     return app

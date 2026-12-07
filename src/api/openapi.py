@@ -29,6 +29,8 @@ CANONICAL_PATH_ORDER: tuple[str, ...] = (
     "/api/metrics/history",
     "/api/settings",
     "/api/session",
+    "/api/mcp/config",
+    "/api/mcp/token",
     "/api/workspaces",
 )
 

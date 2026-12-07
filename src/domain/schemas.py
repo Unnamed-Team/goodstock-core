@@ -2,6 +2,24 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.domain.mcp_policy import (
+    McpAccessLevel as McpAccessLevel,
+)
+from src.domain.mcp_policy import (
+    McpModuleId as McpModuleId,
+)
+from src.domain.mcp_policy import (
+    McpPermissions as McpPermissions,
+)
+from src.domain.mcp_policy import (
+    McpReadOnlyLevel as McpReadOnlyLevel,
+)
+from src.domain.mcp_policy import (
+    McpToolMode as McpToolMode,
+)
+from src.domain.mcp_policy import (
+    McpToolSummary as McpToolSummary,
+)
 from src.domain.permissions import (
     OperatorAccessState as OperatorAccessState,
 )
@@ -381,3 +399,52 @@ class ProductImageUploadResponse(BaseModel):
     image_url: str = Field(description="uri:uploaded_product_image_url")
     content_type: str = Field(description="mime:verified_image_content_type")
     size_bytes: int = Field(ge=1, description="unit:bytes; uploaded_file_size")
+
+
+class McpConfigResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:mcp_workspace_configuration"},
+    )
+
+    workspace_id: str = Field(description="id:workspace_identifier")
+    enabled: bool = Field(description="bool:mcp_server_enabled_for_workspace")
+    has_token: bool = Field(description="bool:true_when_active_token_exists")
+    token_prefix: str | None = Field(
+        default=None,
+        description="nullable; str:redacted_token_prefix",
+    )
+    token_created_at_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="nullable; epoch_ms; token_creation_timestamp",
+    )
+    last_used_at_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="nullable; epoch_ms; last_authenticated_mcp_call",
+    )
+    total_calls: int = Field(ge=0, description="count:total_mcp_requests")
+    permissions: McpPermissions = Field(description="ref:McpPermissions")
+    active_tools: list[McpToolSummary] = Field(description="list:McpToolSummary")
+    updated_at_ms: int = Field(ge=0, description="epoch_ms; last_mcp_config_update")
+
+
+class McpTokenRotatedResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:mcp_token_rotation_result"},
+    )
+
+    token: str = Field(min_length=16, description="secret:one_time_plaintext_mcp_bearer_token")
+    config: McpConfigResponse = Field(description="ref:McpConfigResponse")
+
+
+class UpdateMcpConfigRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:update_mcp_config_payload"},
+    )
+
+    enabled: bool = Field(description="bool:mcp_server_enabled_for_workspace")
+    permissions: McpPermissions = Field(description="ref:McpPermissions")

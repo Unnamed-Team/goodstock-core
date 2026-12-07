@@ -18,6 +18,7 @@ type OperatorCapability = Literal[
     "scenarios:simulate",
     "scenarios:reset",
     "session:edit_store",
+    "mcp:manage",
 ]
 
 ALL_CAPABILITIES: tuple[OperatorCapability, ...] = (
@@ -33,6 +34,7 @@ ALL_CAPABILITIES: tuple[OperatorCapability, ...] = (
     "scenarios:simulate",
     "scenarios:reset",
     "session:edit_store",
+    "mcp:manage",
 )
 
 CAPABILITIES_BY_STATE: Mapping[OperatorAccessState, tuple[OperatorCapability, ...]] = {
@@ -54,6 +56,7 @@ CAPABILITY_LABELS: Mapping[OperatorCapability, str] = {
     "scenarios:simulate": "ejecutar simulaciones operativas",
     "scenarios:reset": "restablecer la tienda de prueba",
     "session:edit_store": "modificar el nombre de la sucursal",
+    "mcp:manage": "administrar el servidor MCP y los tokens de acceso",
 }
 
 

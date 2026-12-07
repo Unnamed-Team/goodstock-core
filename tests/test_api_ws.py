@@ -470,7 +470,7 @@ def test_openapi_contract_completeness(
     )
     spec = app.openapi()
     assert len(spec["servers"]) >= 1
-    assert len(spec["tags"]) == 8
+    assert len(spec["tags"]) == 9
 
     live_ops: set[tuple[str, str]] = set()
     for path, methods in spec["paths"].items():

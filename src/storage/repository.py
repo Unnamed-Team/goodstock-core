@@ -16,12 +16,15 @@ from src.domain.schemas import (
     AcceptSubstituteResponse,
     CreateProductRequest,
     EventIngestResponse,
+    McpConfigResponse,
+    McpTokenRotatedResponse,
     MetricsHistoryPoint,
     OperatorSession,
     ProductDeleteResponse,
     ProductMutationResponse,
     ScenarioResetResponse,
     StoreSettings,
+    UpdateMcpConfigRequest,
     UpdateProductRequest,
     UpdateSessionRequest,
     UpdateStoreSettingsRequest,
@@ -55,6 +58,7 @@ from src.storage.models import (
     AbMetricsRow,
     AlertRow,
     InventoryStateRow,
+    McpWorkspaceConfigRow,
     MetricsHistoryRow,
     MisplacedItemRow,
     OperatorSessionRow,
@@ -69,6 +73,7 @@ from src.storage.models import (
 from src.storage.repositories.alerts_repo import AlertsRepository
 from src.storage.repositories.catalog_repo import CatalogRepository
 from src.storage.repositories.inventory_repo import InventoryStateRepository
+from src.storage.repositories.mcp_repo import McpRepository
 from src.storage.repositories.metrics_repo import MetricsRepository
 from src.storage.repositories.settings_repo import SettingsRepository
 
@@ -134,6 +139,7 @@ class InventoryRepository:
         self._alerts_repo: AlertsRepository = AlertsRepository()
         self._metrics_repo: MetricsRepository = MetricsRepository()
         self._settings_repo: SettingsRepository = SettingsRepository(catalog)
+        self._mcp_repo: McpRepository = McpRepository()
         self._locks: dict[tuple[str, ScenarioId], asyncio.Lock] = {}
         self._write_lock: asyncio.Lock = asyncio.Lock()
         self._seeded_workspaces: set[str] = set()
@@ -238,6 +244,7 @@ class InventoryRepository:
         )
         if workspace_id != SHARED_LIVE_CAMERA_WORKSPACE_ID:
             await self._settings_repo.seed_session(session, now_ms, workspace_id)
+            await self._mcp_repo.seed_config(session, now_ms, workspace_id)
         return expires_at_ms
 
     async def _delete_workspace_rows(
@@ -258,6 +265,7 @@ class InventoryRepository:
             MetricsHistoryRow,
             StoreSettingsRow,
             OperatorSessionRow,
+            McpWorkspaceConfigRow,
             ScenarioSeqRow,
             ProductRow,
             WorkspaceRow,
@@ -1522,3 +1530,60 @@ class InventoryRepository:
         ts = self._resolve_now_ms(now_ms)
         async with self._write_lock, self._db.new_session() as session, session.begin():
             return await self._settings_repo.update_session(session, request, ts, workspace_id)
+
+    async def get_mcp_config(
+        self,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> McpConfigResponse:
+        async with self._db.new_session() as session:
+            return await self._mcp_repo.get_config(session, workspace_id)
+
+    async def update_mcp_config(
+        self,
+        request: UpdateMcpConfigRequest,
+        now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> McpConfigResponse:
+        ts = self._resolve_now_ms(now_ms)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            return await self._mcp_repo.update_config(session, request, ts, workspace_id)
+
+    async def rotate_mcp_token(
+        self,
+        now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> McpTokenRotatedResponse:
+        ts = self._resolve_now_ms(now_ms)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            return await self._mcp_repo.rotate_token(session, ts, workspace_id)
+
+    async def revoke_mcp_token(
+        self,
+        now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> McpConfigResponse:
+        ts = self._resolve_now_ms(now_ms)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            return await self._mcp_repo.revoke_token(session, ts, workspace_id)
+
+    async def authenticate_mcp_token(
+        self,
+        raw_token: str,
+        now_ms: int | None = None,
+        *,
+        record_usage: bool = False,
+    ) -> tuple[str, McpConfigResponse] | None:
+        ts = self._resolve_now_ms(now_ms)
+        async with self._write_lock, self._db.new_session() as session, session.begin():
+            found = await self._mcp_repo.find_by_token(
+                session,
+                raw_token,
+                ts,
+                record_usage=record_usage,
+            )
+            if found is None:
+                return None
+            found_ws, _config = found
+            await self._upsert_workspace_row(session, found_ws, ts)
+            self._last_touch_ms[found_ws] = ts
+            return found

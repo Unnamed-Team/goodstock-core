@@ -1,6 +1,11 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery, WorkspaceIdDep
+from src.api.dependencies import (
+    RuntimeDep,
+    ScenarioQuery,
+    WorkspaceIdDep,
+    require_capability_dep,
+)
 from src.domain.schemas import (
     ApiErrorResponse,
     OperatorSession,
@@ -40,8 +45,13 @@ async def get_store_settings(
     summary="update_scenario_settings",
     description="mutates:sqlite+ram; persists reconciliation thresholds and sim flag",
     responses={
+        403: {
+            "model": ApiErrorResponse,
+            "description": "error_code:FORBIDDEN_ROLE_ACTION",
+        },
         404: {"model": ApiErrorResponse, "description": "error_code:SCENARIO_NOT_FOUND"},
     },
+    dependencies=[Depends(require_capability_dep("settings:update"))],
 )
 async def put_store_settings(
     runtime: RuntimeDep,

@@ -2,6 +2,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import DEFAULT_WORKSPACE_ID
+from src.domain.permissions import resolve_access_state, resolve_capabilities
 from src.domain.schemas import (
     OperatorSession,
     StoreSettings,
@@ -32,6 +33,8 @@ class SettingsRepository:
             role="SUPERVISOR",
             store_name=self._catalog.store_name,
             active=True,
+            access_state=resolve_access_state("SUPERVISOR", True),
+            capabilities=resolve_capabilities("SUPERVISOR", True),
             updated_at_ms=0,
         )
 
@@ -151,12 +154,30 @@ class SettingsRepository:
         now_ms: int,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> OperatorSession:
+        existing_row = await session.get(OperatorSessionRow, (workspace_id, "default"))
+        fallback_store_name = (
+            existing_row.store_name
+            if existing_row is not None
+            else self._catalog.store_name
+        )
+        can_edit_store = (request.role == "SUPERVISOR" and request.active) or (
+            existing_row is not None
+            and existing_row.role == "SUPERVISOR"
+            and bool(existing_row.active)
+        )
+        resolved_store_name = (
+            request.store_name.strip() or self._catalog.store_name
+            if can_edit_store
+            else fallback_store_name
+        )
         next_session = OperatorSession(
             session_id="default",
             operator_name=request.operator_name.strip() or "Operador Turno",
             role=request.role,
-            store_name=request.store_name.strip() or self._catalog.store_name,
+            store_name=resolved_store_name,
             active=request.active,
+            access_state=resolve_access_state(request.role, request.active),
+            capabilities=resolve_capabilities(request.role, request.active),
             updated_at_ms=now_ms,
         )
         stmt = sqlite_insert(OperatorSessionRow).values(

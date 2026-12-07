@@ -2,8 +2,11 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated, cast
 
+import httpx
 from fastapi import Depends, Header, Query, Request, WebSocket
 from fastapi import Path as ApiPath
 
@@ -14,8 +17,19 @@ from src.config import (
     WORKSPACE_HEADER_NAME,
     AppSettings,
 )
-from src.domain.exceptions import InvalidWorkspaceIdError
-from src.domain.schemas import WorkspaceSessionResponse
+from src.domain.exceptions import (
+    InsufficientRolePermissionError,
+    InvalidWorkspaceIdError,
+)
+from src.domain.permissions import OperatorCapability, has_capability_for_state
+from src.domain.schemas import (
+    CreateProductRequest,
+    OperatorSession,
+    ProductDeleteResponse,
+    ProductMutationResponse,
+    UpdateProductRequest,
+    WorkspaceSessionResponse,
+)
 from src.engine.causal_basket import CausalBasketEngine
 from src.engine.dark_inventory import ParticleFilterEngine
 from src.engine.rescue_agent import CheckoutRescueAgent
@@ -30,10 +44,21 @@ from src.gen.contracts import (
     WsEnvelope,
     WsFrameType,
 )
+from src.storage.media_storage import MediaStorage
 from src.storage.repository import SCENARIO_IDS, InventoryRepository
 
 logger = logging.getLogger(__name__)
 WORKSPACE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@dataclass(slots=True)
+class WorkspaceEngines:
+    products: list[ProductSpec]
+    products_by_sku: dict[str, ProductSpec]
+    particle_filter: ParticleFilterEngine
+    causal_engine: CausalBasketEngine
+    optimizer: RestockOptimizer
+    rescue_agent: CheckoutRescueAgent
 
 
 def now_ms() -> int:
@@ -58,6 +83,7 @@ class GoodStockRuntime:
         catalog: CatalogContract,
         anchors: StoreAnchorsContract,
         repo: InventoryRepository,
+        media_storage: MediaStorage,
         particle_filter: ParticleFilterEngine,
         causal_engine: CausalBasketEngine,
         optimizer: RestockOptimizer,
@@ -68,12 +94,15 @@ class GoodStockRuntime:
         self.catalog: CatalogContract = catalog
         self.anchors: StoreAnchorsContract = anchors
         self.repo: InventoryRepository = repo
+        self.media_storage: MediaStorage = media_storage
         self.particle_filter: ParticleFilterEngine = particle_filter
         self.causal_engine: CausalBasketEngine = causal_engine
         self.optimizer: RestockOptimizer = optimizer
         self.rescue_agent: CheckoutRescueAgent = rescue_agent
         self.ws_hub: MessagePackWsHub = ws_hub
         self.tasks_cache: dict[tuple[str, ScenarioId], list[RestockTask]] = {}
+        self._workspace_engines: dict[str, WorkspaceEngines] = {}
+        self._shared_rescue_http_client: httpx.AsyncClient | None = None
         self.started_at_ms: int = now_ms()
         self.products_by_sku: dict[str, ProductSpec] = {
             product.sku_id: product for product in catalog.products
@@ -102,11 +131,90 @@ class GoodStockRuntime:
             return SHARED_LIVE_CAMERA_WORKSPACE_ID
         return validated
 
+    def _get_rescue_http_client(self) -> httpx.AsyncClient | None:
+        if not (self.settings.gemini_api_key or self.settings.groq_api_key):
+            return None
+        if self._shared_rescue_http_client is None or self._shared_rescue_http_client.is_closed:
+            self._shared_rescue_http_client = httpx.AsyncClient()
+        return self._shared_rescue_http_client
+
+    async def close_resources(self) -> None:
+        if (
+            self._shared_rescue_http_client is not None
+            and not self._shared_rescue_http_client.is_closed
+        ):
+            await self._shared_rescue_http_client.aclose()
+            self._shared_rescue_http_client = None
+
+    async def get_workspace_engines(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId = "sim_lider",
+    ) -> WorkspaceEngines:
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        cached = self._workspace_engines.get(effective_ws)
+        if cached is not None:
+            return cached
+        products = await self.repo.list_products(effective_ws, scenario_id)
+        return self._build_workspace_engines(effective_ws, products, previous=None)
+
+    def _build_workspace_engines(
+        self,
+        effective_ws: str,
+        products: list[ProductSpec],
+        previous: WorkspaceEngines | None,
+    ) -> WorkspaceEngines:
+        product_skus = {product.sku_id for product in products}
+        filtered_links = [
+            link
+            for link in self.catalog.causal_links
+            if link.trigger_sku_id in product_skus and link.dependent_sku_id in product_skus
+        ]
+        dynamic_catalog = self.catalog.model_copy(
+            update={
+                "products": products,
+                "causal_links": filtered_links,
+            }
+        )
+        particle_filter = ParticleFilterEngine(catalog=dynamic_catalog)
+        if previous is not None:
+            particle_filter.copy_workspace_state_from(previous.particle_filter, effective_ws)
+        causal_engine = CausalBasketEngine(catalog=dynamic_catalog)
+        optimizer = RestockOptimizer(catalog=dynamic_catalog, anchors=self.anchors)
+        rescue_agent = CheckoutRescueAgent(
+            catalog=dynamic_catalog,
+            gemini_api_key=self.settings.gemini_api_key,
+            groq_api_key=self.settings.groq_api_key,
+            http_client=self._get_rescue_http_client(),
+        )
+        engines = WorkspaceEngines(
+            products=products,
+            products_by_sku={product.sku_id: product for product in products},
+            particle_filter=particle_filter,
+            causal_engine=causal_engine,
+            optimizer=optimizer,
+            rescue_agent=rescue_agent,
+        )
+        self._workspace_engines[effective_ws] = engines
+        return engines
+
+    async def refresh_workspace_engines(
+        self,
+        workspace_id: str,
+        scenario_id: ScenarioId = "sim_lider",
+    ) -> WorkspaceEngines:
+        effective_ws = self.resolve_workspace(workspace_id, scenario_id)
+        previous = self._workspace_engines.get(effective_ws)
+        products = await self.repo.list_products(effective_ws, scenario_id)
+        return self._build_workspace_engines(effective_ws, products, previous=previous)
+
     async def evict_workspaces_runtime(self, workspace_ids: list[str]) -> None:
         for workspace_id in workspace_ids:
             for scenario_id in SCENARIO_IDS:
                 self.tasks_cache.pop((workspace_id, scenario_id), None)
+            self._workspace_engines.pop(workspace_id, None)
             self.particle_filter.evict_workspace(workspace_id)
+            self.media_storage.delete_workspace_media(workspace_id)
             await self.shopper_sim.evict_workspace(workspace_id)
 
     async def create_workspace(self) -> WorkspaceSessionResponse:
@@ -133,6 +241,25 @@ class GoodStockRuntime:
             await self.evict_workspaces_runtime(evicted)
         return effective_ws
 
+    async def require_capability(
+        self,
+        workspace_id: str,
+        capability: OperatorCapability,
+    ) -> OperatorSession:
+        session_ws = await self.ensure_workspace_ready(workspace_id)
+        operator_session = await self.repo.get_session(session_ws)
+        if not has_capability_for_state(
+            operator_session.role,
+            operator_session.active,
+            capability,
+        ):
+            raise InsufficientRolePermissionError(
+                capability=capability,
+                current_role=operator_session.role,
+                access_state=operator_session.access_state,
+            )
+        return operator_session
+
     async def get_tasks(
         self,
         workspace_id: str,
@@ -144,6 +271,66 @@ class GoodStockRuntime:
         if cached is None:
             return list(await self.recompute_engine(effective_ws, scenario_id))
         return list(cached)
+
+    async def create_product(
+        self,
+        workspace_id: str,
+        request: CreateProductRequest,
+    ) -> ProductMutationResponse:
+        effective_ws = await self.ensure_workspace_ready(workspace_id, request.scenario_id)
+        response = await self.repo.create_product(request, workspace_id=effective_ws)
+        await self.refresh_workspace_engines(effective_ws, request.scenario_id)
+        await self.recompute_and_broadcast(
+            effective_ws,
+            request.scenario_id,
+            "CATALOG_UPDATED",
+        )
+        return response
+
+    async def update_product(
+        self,
+        workspace_id: str,
+        sku_id: str,
+        request: UpdateProductRequest,
+    ) -> ProductMutationResponse:
+        effective_ws = await self.ensure_workspace_ready(workspace_id, request.scenario_id)
+        response, stale_image_url = await self.repo.update_product(
+            sku_id,
+            request,
+            workspace_id=effective_ws,
+        )
+        if stale_image_url:
+            self.media_storage.delete_product_image_by_url(effective_ws, stale_image_url)
+        await self.refresh_workspace_engines(effective_ws, request.scenario_id)
+        await self.recompute_and_broadcast(
+            effective_ws,
+            request.scenario_id,
+            "CATALOG_UPDATED",
+        )
+        return response
+
+    async def delete_product(
+        self,
+        workspace_id: str,
+        sku_id: str,
+        scenario_id: ScenarioId,
+    ) -> ProductDeleteResponse:
+        effective_ws = await self.ensure_workspace_ready(workspace_id, scenario_id)
+        await self.shopper_sim.cancel_restock_worker(scenario_id, sku_id, effective_ws)
+        response, deleted_product = await self.repo.delete_product(
+            sku_id,
+            scenario_id=scenario_id,
+            workspace_id=effective_ws,
+        )
+        self.shopper_sim.remove_sku_from_carts(scenario_id, sku_id, effective_ws)
+        if deleted_product.image_url:
+            self.media_storage.delete_product_image_by_url(
+                effective_ws,
+                deleted_product.image_url,
+            )
+        await self.refresh_workspace_engines(effective_ws, scenario_id)
+        await self.recompute_and_broadcast(effective_ws, scenario_id, "CATALOG_UPDATED")
+        return response
 
     async def run_workspace_gc_loop(self) -> None:
         while True:
@@ -178,9 +365,10 @@ class GoodStockRuntime:
     ) -> list[RestockTask]:
         effective_ws = self.resolve_workspace(workspace_id, scenario_id)
         started = time.perf_counter()
+        engines = await self.get_workspace_engines(effective_ws, scenario_id)
         states = await self.repo.get_inventory(scenario_id, effective_ws)
         assignments = await self.repo.get_assignments(scenario_id, effective_ws)
-        estimates = self.particle_filter.estimate_batch(
+        estimates = engines.particle_filter.estimate_batch(
             scenario_id,
             states,
             workspace_id=effective_ws,
@@ -193,8 +381,8 @@ class GoodStockRuntime:
             sku_id: estimate.stockout_probability
             for sku_id, estimate in estimates.items()
         }
-        cbar_map = self.causal_engine.compute_cbar(stockout_probs)
-        tasks = self.optimizer.rank_tasks(
+        cbar_map = engines.causal_engine.compute_cbar(stockout_probs)
+        tasks = engines.optimizer.rank_tasks(
             scenario_id=scenario_id,
             states=states,
             estimated_carts=estimated_carts,
@@ -304,6 +492,18 @@ def get_workspace_id(
 RuntimeDep = Annotated[GoodStockRuntime, Depends(get_runtime)]
 WsRuntimeDep = Annotated[GoodStockRuntime, Depends(get_ws_runtime)]
 WorkspaceIdDep = Annotated[str, Depends(get_workspace_id)]
+
+
+def require_capability_dep(
+    capability: OperatorCapability,
+) -> Callable[[RuntimeDep, WorkspaceIdDep], Awaitable[OperatorSession]]:
+    async def _guard(
+        runtime: RuntimeDep,
+        workspace_id: WorkspaceIdDep,
+    ) -> OperatorSession:
+        return await runtime.require_capability(workspace_id, capability)
+
+    return _guard
 
 ScenarioQuery = Annotated[
     ScenarioId,

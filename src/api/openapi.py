@@ -6,8 +6,11 @@ from src.gen.contracts import CatalogContract, WsEnvelope, WsInboundTelemetry
 CANONICAL_PATH_ORDER: tuple[str, ...] = (
     "/api/health",
     "/api/products",
+    "/api/products/{sku_id}",
     "/api/catalog",
     "/api/products/{sku_id}/image",
+    "/api/media/products",
+    "/api/media/products/{workspace_id}/{filename}",
     "/api/inventory",
     "/api/tasks",
     "/api/alerts",

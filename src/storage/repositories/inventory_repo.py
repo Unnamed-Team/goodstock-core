@@ -615,3 +615,26 @@ class InventoryStateRepository:
             await self.upsert_inventory_state(session, initial_state, workspace_id)
             seeded_states[product.sku_id] = initial_state
         return seeded_states
+
+    async def delete_sku_rows(
+        self,
+        session: AsyncSession,
+        scenario_id: ScenarioId,
+        sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> None:
+        for model in (
+            InventoryStateRow,
+            ProcessedEventRow,
+            PendingRemovalLotRow,
+            AlertRow,
+            RestockAssignmentRow,
+            MisplacedItemRow,
+        ):
+            await session.execute(
+                delete(model).where(
+                    model.workspace_id == workspace_id,
+                    model.scenario_id == scenario_id,
+                    model.sku_id == sku_id,
+                )
+            )

@@ -1,3 +1,11 @@
+from src.domain.permissions import (
+    CAPABILITY_LABELS,
+    OperatorAccessState,
+    OperatorCapability,
+    OperatorRole,
+)
+
+
 class GoodStockDomainError(Exception):
     error_code: str
     status_code: int
@@ -211,3 +219,59 @@ class InvalidWorkspaceIdError(GoodStockDomainError):
             details={"workspace_id": workspace_id[:64]},
         )
         self.workspace_id = workspace_id
+
+
+class DuplicateSkuError(GoodStockDomainError):
+    sku_id: str
+
+    def __init__(self, sku_id: str) -> None:
+        super().__init__(
+            f"Ya existe un producto con el SKU {sku_id}.",
+            error_code="DUPLICATE_SKU",
+            status_code=409,
+            details={"sku_id": sku_id},
+        )
+        self.sku_id = sku_id
+
+
+class InvalidMediaUploadError(GoodStockDomainError):
+    def __init__(self, message: str, *, status_code: int = 422) -> None:
+        super().__init__(
+            message,
+            error_code="INVALID_MEDIA_UPLOAD",
+            status_code=status_code,
+        )
+
+
+class InsufficientRolePermissionError(GoodStockDomainError):
+    capability: OperatorCapability
+    current_role: OperatorRole
+    access_state: OperatorAccessState
+
+    def __init__(
+        self,
+        capability: OperatorCapability,
+        current_role: OperatorRole,
+        access_state: OperatorAccessState,
+    ) -> None:
+        action_label = CAPABILITY_LABELS.get(capability, capability)
+        if access_state == "SHIFT_PAUSED":
+            message = (
+                f"El turno está en pausa y no permite {action_label}. "
+                "Reanuda tu turno en Sesión para continuar."
+            )
+        else:
+            message = f"El rol Reponedor no tiene permiso para {action_label}."
+        super().__init__(
+            message,
+            error_code="FORBIDDEN_ROLE_ACTION",
+            status_code=403,
+            details={
+                "capability": capability,
+                "current_role": current_role,
+                "access_state": access_state,
+            },
+        )
+        self.capability = capability
+        self.current_role = current_role
+        self.access_state = access_state

@@ -1,8 +1,14 @@
 from uuid import uuid4
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-from src.api.dependencies import RuntimeDep, ScenarioPath, WorkspaceIdDep, now_ms
+from src.api.dependencies import (
+    RuntimeDep,
+    ScenarioPath,
+    WorkspaceIdDep,
+    now_ms,
+    require_capability_dep,
+)
 from src.domain.schemas import ApiErrorResponse, RushSimulationResponse, ScenarioResetResponse
 from src.gen.contracts import StoreEventPayload
 
@@ -32,8 +38,10 @@ def _split_quantity(total: int, max_chunk: int) -> list[int]:
         "side_effects=cancels_workers+recompute_engine+ws_broadcast(SCENARIO_RESET)"
     ),
     responses={
+        403: {"model": ApiErrorResponse, "description": "error_code:FORBIDDEN_ROLE_ACTION"},
         404: {"model": ApiErrorResponse, "description": "error_code:SCENARIO_NOT_FOUND"},
     },
+    dependencies=[Depends(require_capability_dep("scenarios:reset"))],
 )
 async def reset_scenario(
     runtime: RuntimeDep,
@@ -44,7 +52,9 @@ async def reset_scenario(
     await runtime.shopper_sim.cancel_scenario_workers(scenario_id, effective_ws)
     response = await runtime.repo.reset_scenario(scenario_id, workspace_id=effective_ws)
     runtime.shopper_sim.reset_carts(scenario_id, effective_ws)
-    runtime.particle_filter.reset(scenario_id, workspace_id=effective_ws)
+    runtime.media_storage.delete_workspace_media(effective_ws)
+    engines = await runtime.refresh_workspace_engines(effective_ws, scenario_id)
+    engines.particle_filter.reset(scenario_id, workspace_id=effective_ws)
     await runtime.recompute_and_broadcast(effective_ws, scenario_id, "SCENARIO_RESET")
     return response
 
@@ -60,8 +70,10 @@ async def reset_scenario(
         "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
     ),
     responses={
+        403: {"model": ApiErrorResponse, "description": "error_code:FORBIDDEN_ROLE_ACTION"},
         404: {"model": ApiErrorResponse, "description": "error_code:SCENARIO_NOT_FOUND"},
     },
+    dependencies=[Depends(require_capability_dep("scenarios:simulate"))],
 )
 async def simulate_rush(
     runtime: RuntimeDep,

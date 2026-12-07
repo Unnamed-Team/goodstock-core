@@ -116,6 +116,29 @@ class ParticleFilterEngine:
             self._log_weights.pop(key, None)
             self._prev_pending.pop(key, None)
 
+    def copy_workspace_state_from(
+        self,
+        previous: "ParticleFilterEngine",
+        workspace_id: str,
+    ) -> None:
+        if self._n_particles != previous._n_particles or self._n_skus == 0:
+            return
+        for scenario_id in SCENARIO_IDS:
+            key = (workspace_id, scenario_id)
+            if key not in previous._particles:
+                continue
+            self._ensure_bucket(workspace_id, scenario_id)
+            prev_p = previous._particles[key]
+            prev_w = previous._log_weights[key]
+            prev_pend = previous._prev_pending[key]
+            for sku_id, next_idx in self._sku_to_idx.items():
+                prev_idx = previous._sku_to_idx.get(sku_id)
+                if prev_idx is None:
+                    continue
+                self._particles[key][next_idx] = prev_p[prev_idx]
+                self._log_weights[key][next_idx] = prev_w[prev_idx]
+                self._prev_pending[key][next_idx] = prev_pend[prev_idx]
+
     def reset(
         self,
         scenario_id: ScenarioId | None = None,

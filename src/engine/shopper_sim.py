@@ -61,9 +61,6 @@ class ShopperSimulator:
             [str, ScenarioId, WsFrameType, str | None], Awaitable[None]
         ] = recompute_and_broadcast
         self.enabled: bool = enabled
-        self.products_by_sku: dict[str, ProductSpec] = {
-            product.sku_id: product for product in catalog.products
-        }
         self.active_carts: dict[tuple[str, ScenarioId], list[ActiveShopperCart]] = {}
         self.restock_workers: dict[tuple[str, ScenarioId, str], asyncio.Task[None]] = {}
         self.misplaced_workers: dict[tuple[str, ScenarioId, str], asyncio.Task[None]] = {}
@@ -110,6 +107,34 @@ class ShopperSimulator:
         self.active_carts[key] = self._initial_sim_carts() if scenario_id == "sim_lider" else []
         if scenario_id == "sim_lider":
             self._slot_cursors[workspace_id] = 0
+
+    def remove_sku_from_carts(
+        self,
+        scenario_id: ScenarioId,
+        sku_id: str,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> None:
+        key = (workspace_id, scenario_id)
+        carts = self.active_carts.get(key)
+        if not carts:
+            return
+        for idx, cart in enumerate(carts):
+            filtered_items = [line for line in cart.items if line.sku_id != sku_id]
+            next_target = None if cart.target_sku_id == sku_id else cart.target_sku_id
+            if len(filtered_items) == len(cart.items) and next_target == cart.target_sku_id:
+                continue
+            next_total = sum(line.quantity for line in filtered_items)
+            next_phase = (
+                "BROWSING" if next_total == 0 and cart.phase == "CHECKOUT" else cart.phase
+            )
+            carts[idx] = cart.model_copy(
+                update={
+                    "items": filtered_items,
+                    "total_units": next_total,
+                    "target_sku_id": next_target,
+                    "phase": next_phase,
+                }
+            )
 
     def schedule_restock_worker(
         self,
@@ -182,7 +207,8 @@ class ShopperSimulator:
         sku_id: str,
     ) -> None:
         key = (workspace_id, scenario_id, sku_id)
-        product = self.products_by_sku.get(sku_id)
+        products = await self._repo.list_products(workspace_id, scenario_id)
+        product = next((item for item in products if item.sku_id == sku_id), None)
         if product is None:
             return
         walk_seconds = max(1.6, min(3.0, product.aisle_distance_m * 0.11))
@@ -492,7 +518,8 @@ class ShopperSimulator:
             return
 
         candidates: list[tuple[ProductSpec, SkuInventoryState]] = []
-        for product in self._catalog.products:
+        products = await self._repo.list_products(workspace_id, scenario_id)
+        for product in products:
             state = inventory_map.get(product.sku_id)
             if state is not None and state.observed_shelf_stock > 0:
                 candidates.append((product, state))

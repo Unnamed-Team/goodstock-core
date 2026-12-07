@@ -1,6 +1,12 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-from src.api.dependencies import RuntimeDep, ScenarioQuery, SkuPath, WorkspaceIdDep
+from src.api.dependencies import (
+    RuntimeDep,
+    ScenarioQuery,
+    SkuPath,
+    WorkspaceIdDep,
+    require_capability_dep,
+)
 from src.domain.schemas import ApiErrorResponse
 from src.gen.contracts import RestockDispatchRequest, RestockDispatchResponse, RestockTask
 
@@ -34,11 +40,16 @@ async def get_tasks(
         "side_effects=ws_broadcast(INVENTORY_UPDATED)+async_restock_worker(sim_lider)"
     ),
     responses={
+        403: {
+            "model": ApiErrorResponse,
+            "description": "error_code:FORBIDDEN_ROLE_ACTION",
+        },
         404: {
             "model": ApiErrorResponse,
             "description": "error_code:SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
         },
     },
+    dependencies=[Depends(require_capability_dep("restock:dispatch"))],
 )
 async def dispatch_restock(
     runtime: RuntimeDep,
@@ -68,11 +79,16 @@ async def dispatch_restock(
         "side_effects=recompute_engine+ws_broadcast(INVENTORY_UPDATED)"
     ),
     responses={
+        403: {
+            "model": ApiErrorResponse,
+            "description": "error_code:FORBIDDEN_ROLE_ACTION",
+        },
         404: {
             "model": ApiErrorResponse,
             "description": "error_code:SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
         },
     },
+    dependencies=[Depends(require_capability_dep("restock:dispatch"))],
 )
 async def cancel_restock_dispatch(
     runtime: RuntimeDep,

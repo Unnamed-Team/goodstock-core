@@ -1,5 +1,8 @@
 import asyncio
+import math
+import re
 import time
+import unicodedata
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,24 +11,34 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import DEFAULT_WORKSPACE_ID, SHARED_LIVE_CAMERA_WORKSPACE_ID
-from src.domain.exceptions import ScenarioNotFoundError
+from src.domain.exceptions import InvalidStateTransitionError, ScenarioNotFoundError
 from src.domain.schemas import (
     AcceptSubstituteResponse,
+    CreateProductRequest,
     EventIngestResponse,
     MetricsHistoryPoint,
     OperatorSession,
+    ProductDeleteResponse,
+    ProductMutationResponse,
     ScenarioResetResponse,
     StoreSettings,
+    UpdateProductRequest,
     UpdateSessionRequest,
     UpdateStoreSettingsRequest,
     WorkspaceSessionResponse,
 )
-from src.domain.state_machine import apply_human_alert_resolution, apply_store_event
+from src.domain.state_machine import (
+    apply_human_alert_resolution,
+    apply_store_event,
+    build_initial_inventory_state,
+    compute_available_online,
+)
 from src.gen.contracts import (
     ABMetrics,
     AcceptSubstituteRequest,
     AlertReviewRequest,
     AssignmentStatus,
+    BayAnchor,
     CatalogContract,
     MisplacedItem,
     ProductSpec,
@@ -33,6 +46,7 @@ from src.gen.contracts import (
     RestockDispatchResponse,
     ScenarioId,
     SkuInventoryState,
+    StoreAnchorsContract,
     StoreEventPayload,
     Vec3,
 )
@@ -46,6 +60,7 @@ from src.storage.models import (
     OperatorSessionRow,
     PendingRemovalLotRow,
     ProcessedEventRow,
+    ProductRow,
     RestockAssignmentRow,
     ScenarioSeqRow,
     StoreSettingsRow,
@@ -62,6 +77,38 @@ RESERVED_WORKSPACE_IDS: frozenset[str] = frozenset(
     {DEFAULT_WORKSPACE_ID, SHARED_LIVE_CAMERA_WORKSPACE_ID}
 )
 TOUCH_THROTTLE_MS = 30_000
+CUSTOM_SKU_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+
+
+def _slugify_ascii(raw: str) -> str:
+    normalized = unicodedata.normalize("NFKD", raw)
+    ascii_only = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "-", ascii_only).strip("-").lower()
+    return cleaned or "producto"
+
+
+def _resolve_sku_id(
+    requested_sku: str | None,
+    name: str,
+    existing_skus: set[str],
+) -> str:
+    if requested_sku is not None and requested_sku.strip():
+        candidate = requested_sku.strip().upper()
+        if not CUSTOM_SKU_PATTERN.fullmatch(candidate):
+            raise InvalidStateTransitionError(
+                "El código SKU debe tener entre 2 y 64 caracteres "
+                "alfanuméricos, guiones o guion bajo."
+            )
+        return candidate
+
+    slug = _slugify_ascii(name).upper()[:28].strip("-") or "PRODUCTO"
+    base = slug if slug.startswith("SKU-") else f"SKU-{slug}"
+    if base not in existing_skus:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in existing_skus:
+        suffix += 1
+    return f"{base}-{suffix}"
 
 
 class InventoryRepository:
@@ -71,9 +118,14 @@ class InventoryRepository:
         catalog: CatalogContract,
         workspace_ttl_seconds: int = 3600,
         max_workspaces: int = 100,
+        anchors: StoreAnchorsContract | None = None,
     ) -> None:
         self._db: DatabaseManager = DatabaseManager(db_path)
         self._catalog: CatalogContract = catalog
+        self._anchors: StoreAnchorsContract | None = anchors
+        self._bays_by_id: dict[str, BayAnchor] = (
+            {bay.bay_id: bay for bay in anchors.bays} if anchors is not None else {}
+        )
         self._workspace_ttl_ms: int = max(60, workspace_ttl_seconds) * 1000
         self._max_workspaces: int = max(5, max_workspaces)
         catalog_order = tuple(product.sku_id for product in catalog.products)
@@ -111,6 +163,35 @@ class InventoryRepository:
             self._locks[key] = lock
         return lock
 
+    def _resolve_bay_fields(
+        self,
+        bay_id: str,
+        aisle: str | None,
+        aisle_distance_m: float | None,
+    ) -> tuple[str, str, float]:
+        cleaned_bay = bay_id.strip()
+        bay = self._bays_by_id.get(cleaned_bay)
+        if bay is None and self._bays_by_id:
+            raise InvalidStateTransitionError(
+                f"La ubicación {cleaned_bay} no existe en el plano de la tienda.",
+                details={"bay_id": cleaned_bay},
+            )
+        if bay is not None:
+            resolved_aisle = aisle.strip() if aisle and aisle.strip() else bay.aisle
+            if aisle_distance_m is not None:
+                resolved_dist = round(float(aisle_distance_m), 1)
+            elif self._anchors is not None:
+                dx = bay.camera_focus.x - self._anchors.backroom_origin.x
+                dz = bay.camera_focus.z - self._anchors.backroom_origin.z
+                resolved_dist = max(1.0, round(math.hypot(dx, dz), 1))
+            else:
+                resolved_dist = 15.0
+            return (bay.bay_id, resolved_aisle, resolved_dist)
+
+        resolved_aisle = aisle.strip() if aisle and aisle.strip() else "Pasillo 1 · General"
+        resolved_dist = max(1.0, round(float(aisle_distance_m or 15.0), 1))
+        return (cleaned_bay, resolved_aisle, resolved_dist)
+
     async def _upsert_workspace_row(
         self,
         session: AsyncSession,
@@ -138,10 +219,11 @@ class InventoryRepository:
         self,
         session: AsyncSession,
         workspace_id: str,
-        products: list[ProductSpec],
         now_ms: int,
     ) -> int:
         expires_at_ms = await self._upsert_workspace_row(session, workspace_id, now_ms)
+        await self._catalog_repo.seed_products(session, now_ms, workspace_id)
+        products = await self._catalog_repo.list_products(session, workspace_id)
         target_scenario: ScenarioId = (
             "live_camera" if workspace_id == SHARED_LIVE_CAMERA_WORKSPACE_ID else "sim_lider"
         )
@@ -177,6 +259,7 @@ class InventoryRepository:
             StoreSettingsRow,
             OperatorSessionRow,
             ScenarioSeqRow,
+            ProductRow,
             WorkspaceRow,
         ):
             await session.execute(delete(model).where(model.workspace_id.in_(workspace_ids)))
@@ -218,13 +301,10 @@ class InventoryRepository:
         await self._db.initialize()
         now_ms = int(time.time() * 1000)
         async with self._write_lock, self._db.new_session() as session, session.begin():
-            await self._catalog_repo.seed_products(session, now_ms)
-            products = await self._catalog_repo.list_products(session)
-            await self._seed_workspace_in_session(session, DEFAULT_WORKSPACE_ID, products, now_ms)
+            await self._seed_workspace_in_session(session, DEFAULT_WORKSPACE_ID, now_ms)
             await self._seed_workspace_in_session(
                 session,
                 SHARED_LIVE_CAMERA_WORKSPACE_ID,
-                products,
                 now_ms,
             )
             self._seeded_workspaces.add(DEFAULT_WORKSPACE_ID)
@@ -245,11 +325,9 @@ class InventoryRepository:
         protected = set(protected_workspace_ids) if protected_workspace_ids is not None else set()
         protected.add(workspace_id)
         async with self._write_lock, self._db.new_session() as session, session.begin():
-            products = await self._catalog_repo.list_products(session)
             expires_at_ms = await self._seed_workspace_in_session(
                 session,
                 workspace_id,
-                products,
                 ts,
             )
             evicted = await self._evict_excess_in_session(session, protected)
@@ -288,8 +366,7 @@ class InventoryRepository:
         protected.add(effective_ws)
         async with self._write_lock, self._db.new_session() as session, session.begin():
             if effective_ws not in self._seeded_workspaces:
-                products = await self._catalog_repo.list_products(session)
-                await self._seed_workspace_in_session(session, effective_ws, products, ts)
+                await self._seed_workspace_in_session(session, effective_ws, ts)
                 evicted = await self._evict_excess_in_session(session, protected)
             else:
                 await self._upsert_workspace_row(session, effective_ws, ts)
@@ -322,19 +399,322 @@ class InventoryRepository:
             self._clear_workspace_memory(to_delete)
         return to_delete
 
-    async def list_products(self) -> list[ProductSpec]:
+    async def list_products(
+        self,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+        scenario_id: ScenarioId = "sim_lider",
+    ) -> list[ProductSpec]:
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         async with self._db.new_session() as session:
-            return await self._catalog_repo.list_products(session)
+            return await self._catalog_repo.list_products(session, effective_ws)
+
+    async def create_product(
+        self,
+        request: CreateProductRequest,
+        now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> ProductMutationResponse:
+        effective_ws = self.resolve_workspace_id(workspace_id, request.scenario_id)
+        ts = self._resolve_now_ms(now_ms)
+        resolved_bay_id, resolved_aisle, resolved_dist = self._resolve_bay_fields(
+            request.bay_id,
+            request.aisle,
+            request.aisle_distance_m,
+        )
+        cleaned_name = request.name.strip()
+        cleaned_brand = request.brand.strip()
+        cleaned_category = request.category.strip()
+        if not cleaned_name or not cleaned_brand or not cleaned_category:
+            raise InvalidStateTransitionError(
+                "Nombre, marca y categoría son obligatorios."
+            )
+
+        margin_clp = (
+            min(request.price_clp, request.unit_margin_clp)
+            if request.unit_margin_clp is not None
+            else min(request.price_clp, max(1, round(request.price_clp * 0.35)))
+        )
+        initial_shelf = (
+            min(request.shelf_capacity, request.initial_stock)
+            if request.initial_stock is not None
+            else request.shelf_capacity
+        )
+        target_backroom = (
+            max(0, request.backroom_stock)
+            if request.backroom_stock is not None
+            else request.shelf_capacity * 2
+        )
+
+        async with (
+            self._lock_for(effective_ws, request.scenario_id),
+            self._write_lock,
+            self._db.new_session() as session,
+            session.begin(),
+        ):
+            existing_products = await self._catalog_repo.list_products(session, effective_ws)
+            existing_skus = {p.sku_id for p in existing_products}
+            resolved_sku = _resolve_sku_id(request.sku_id, cleaned_name, existing_skus)
+            valid_subs = list(
+                dict.fromkeys(
+                    sub.strip()
+                    for sub in request.substitute_sku_ids
+                    if sub.strip() in existing_skus and sub.strip() != resolved_sku
+                )
+            )
+            spec = ProductSpec(
+                sku_id=resolved_sku,
+                name=cleaned_name,
+                brand=cleaned_brand,
+                category=cleaned_category,
+                price_clp=request.price_clp,
+                unit_margin_clp=margin_clp,
+                shelf_capacity=request.shelf_capacity,
+                initial_stock=initial_shelf,
+                bay_id=resolved_bay_id,
+                aisle=resolved_aisle,
+                aisle_distance_m=resolved_dist,
+                restock_seconds=request.restock_seconds,
+                hourly_velocity=round(float(request.hourly_velocity), 2),
+                substitute_sku_ids=valid_subs,
+                image_slug=_slugify_ascii(cleaned_name),
+                image_url=request.image_url.strip(),
+            )
+            created_product = await self._catalog_repo.create_product(
+                session,
+                spec,
+                ts,
+                effective_ws,
+            )
+            base_state = build_initial_inventory_state(
+                request.scenario_id,
+                created_product,
+                ts,
+            )
+            next_available = compute_available_online(
+                accounting_stock=base_state.accounting_stock,
+                observed_shelf_stock=base_state.observed_shelf_stock,
+                pending_removals=base_state.pending_removals,
+                active_reservations=base_state.active_reservations,
+                backroom_stock=target_backroom,
+            )
+            initial_state = base_state.model_copy(
+                update={
+                    "backroom_stock": target_backroom,
+                    "available_online": next_available,
+                }
+            )
+            await self._inventory_repo.upsert_inventory_state(
+                session,
+                initial_state,
+                effective_ws,
+            )
+            next_seq = await self._inventory_repo.increment_seq(
+                session,
+                request.scenario_id,
+                effective_ws,
+            )
+            return ProductMutationResponse(
+                product=created_product,
+                state=initial_state,
+                seq=next_seq,
+            )
+
+    async def update_product(
+        self,
+        sku_id: str,
+        request: UpdateProductRequest,
+        now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> tuple[ProductMutationResponse, str | None]:
+        effective_ws = self.resolve_workspace_id(workspace_id, request.scenario_id)
+        ts = self._resolve_now_ms(now_ms)
+        resolved_bay_id, resolved_aisle, resolved_dist = self._resolve_bay_fields(
+            request.bay_id,
+            request.aisle,
+            request.aisle_distance_m,
+        )
+        cleaned_name = request.name.strip()
+        cleaned_brand = request.brand.strip()
+        cleaned_category = request.category.strip()
+        if not cleaned_name or not cleaned_brand or not cleaned_category:
+            raise InvalidStateTransitionError(
+                "Nombre, marca y categoría son obligatorios."
+            )
+
+        margin_clp = (
+            min(request.price_clp, request.unit_margin_clp)
+            if request.unit_margin_clp is not None
+            else min(request.price_clp, max(1, round(request.price_clp * 0.35)))
+        )
+
+        async with (
+            self._lock_for(effective_ws, request.scenario_id),
+            self._write_lock,
+            self._db.new_session() as session,
+            session.begin(),
+        ):
+            existing_products = await self._catalog_repo.list_products(session, effective_ws)
+            existing_skus = {p.sku_id for p in existing_products}
+            current_product = await self._catalog_repo.require_product(
+                session,
+                sku_id,
+                effective_ws,
+            )
+            current_state = await self._inventory_repo.load_sku_state(
+                session,
+                request.scenario_id,
+                sku_id,
+                effective_ws,
+            )
+            valid_subs = list(
+                dict.fromkeys(
+                    sub.strip()
+                    for sub in request.substitute_sku_ids
+                    if sub.strip() in existing_skus and sub.strip() != sku_id
+                )
+            )
+            next_observed = (
+                min(request.shelf_capacity, max(0, request.observed_shelf_stock))
+                if request.observed_shelf_stock is not None
+                else min(request.shelf_capacity, current_state.observed_shelf_stock)
+            )
+            next_backroom = (
+                max(0, request.backroom_stock)
+                if request.backroom_stock is not None
+                else current_state.backroom_stock
+            )
+            delta_observed = next_observed - current_state.observed_shelf_stock
+            next_accounting = max(
+                current_state.pending_removals,
+                current_state.accounting_stock + delta_observed,
+            )
+            next_erp = max(0, current_state.erp_stock + delta_observed)
+            next_available = compute_available_online(
+                accounting_stock=next_accounting,
+                observed_shelf_stock=next_observed,
+                pending_removals=current_state.pending_removals,
+                active_reservations=current_state.active_reservations,
+                backroom_stock=next_backroom,
+            )
+            next_prob = (
+                1.0
+                if next_observed == 0
+                else (
+                    0.0
+                    if current_state.observed_shelf_stock == 0
+                    else current_state.stockout_probability
+                )
+            )
+            next_state = current_state.model_copy(
+                update={
+                    "erp_stock": next_erp,
+                    "accounting_stock": next_accounting,
+                    "observed_shelf_stock": next_observed,
+                    "backroom_stock": next_backroom,
+                    "available_online": next_available,
+                    "stockout_probability": next_prob,
+                    "updated_at_ms": ts,
+                }
+            )
+            next_spec = ProductSpec(
+                sku_id=sku_id,
+                name=cleaned_name,
+                brand=cleaned_brand,
+                category=cleaned_category,
+                price_clp=request.price_clp,
+                unit_margin_clp=margin_clp,
+                shelf_capacity=request.shelf_capacity,
+                initial_stock=min(request.shelf_capacity, next_observed),
+                bay_id=resolved_bay_id,
+                aisle=resolved_aisle,
+                aisle_distance_m=resolved_dist,
+                restock_seconds=request.restock_seconds,
+                hourly_velocity=round(float(request.hourly_velocity), 2),
+                substitute_sku_ids=valid_subs,
+                image_slug=current_product.image_slug or _slugify_ascii(cleaned_name),
+                image_url=request.image_url.strip(),
+            )
+            updated_product, previous_image_url = await self._catalog_repo.update_product(
+                session,
+                sku_id,
+                next_spec,
+                ts,
+                effective_ws,
+            )
+            await self._inventory_repo.upsert_inventory_state(
+                session,
+                next_state,
+                effective_ws,
+            )
+            next_seq = await self._inventory_repo.increment_seq(
+                session,
+                request.scenario_id,
+                effective_ws,
+            )
+            stale_image = (
+                previous_image_url if previous_image_url != updated_product.image_url else None
+            )
+            return (
+                ProductMutationResponse(
+                    product=updated_product,
+                    state=next_state,
+                    seq=next_seq,
+                ),
+                stale_image,
+            )
+
+    async def delete_product(
+        self,
+        sku_id: str,
+        scenario_id: ScenarioId = "sim_lider",
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+    ) -> tuple[ProductDeleteResponse, ProductSpec]:
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
+        async with (
+            self._lock_for(effective_ws, scenario_id),
+            self._write_lock,
+            self._db.new_session() as session,
+            session.begin(),
+        ):
+            deleted_product = await self._catalog_repo.delete_product(
+                session,
+                sku_id,
+                effective_ws,
+            )
+            await self._inventory_repo.delete_sku_rows(
+                session,
+                scenario_id,
+                sku_id,
+                effective_ws,
+            )
+            next_seq = await self._inventory_repo.increment_seq(
+                session,
+                scenario_id,
+                effective_ws,
+            )
+            return (
+                ProductDeleteResponse(sku_id=sku_id, deleted=True, seq=next_seq),
+                deleted_product,
+            )
 
     async def update_product_image(
         self,
         sku_id: str,
         image_url: str,
         now_ms: int | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
+        scenario_id: ScenarioId = "sim_lider",
     ) -> ProductSpec:
+        effective_ws = self.resolve_workspace_id(workspace_id, scenario_id)
         ts = self._resolve_now_ms(now_ms)
         async with self._write_lock, self._db.new_session() as session, session.begin():
-            return await self._catalog_repo.update_image(session, sku_id, image_url, ts)
+            return await self._catalog_repo.update_image(
+                session,
+                sku_id,
+                image_url,
+                ts,
+                effective_ws,
+            )
 
     async def get_inventory(
         self,
@@ -472,7 +852,9 @@ class InventoryRepository:
             if existing is not None:
                 return existing.model_copy(update={"deduplicated": True})
 
-            product = await self._catalog_repo.require_product(session, event.sku_id)
+            product = await self._catalog_repo.require_product(
+                session, event.sku_id, effective_ws
+            )
             current = await self._inventory_repo.load_sku_state(
                 session, event.scenario_id, event.sku_id, effective_ws
             )
@@ -655,7 +1037,7 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            product = await self._catalog_repo.require_product(session, sku_id)
+            product = await self._catalog_repo.require_product(session, sku_id, effective_ws)
             existing = await self._inventory_repo.get_processed_event(
                 session, event_id, effective_ws
             )
@@ -745,7 +1127,9 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            product = await self._catalog_repo.require_product(session, request.substitute_sku_id)
+            product = await self._catalog_repo.require_product(
+                session, request.substitute_sku_id, effective_ws
+            )
             existing = await self._inventory_repo.get_processed_event(
                 session, event_id, effective_ws
             )
@@ -841,7 +1225,9 @@ class InventoryRepository:
                 session, request.scenario_id, alert_id, effective_ws
             )
             alert = alert_row.to_contract()
-            product = await self._catalog_repo.require_product(session, alert.sku_id)
+            product = await self._catalog_repo.require_product(
+                session, alert.sku_id, effective_ws
+            )
             current = await self._inventory_repo.load_sku_state(
                 session, request.scenario_id, alert.sku_id, effective_ws
             )
@@ -885,7 +1271,7 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            products = await self._catalog_repo.list_products(session)
+            products = await self._catalog_repo.list_products(session, effective_ws)
             products_by_sku = {p.sku_id: p for p in products}
             created_alerts = await self._alerts_repo.sweep_expired_lots(
                 session=session,
@@ -942,7 +1328,7 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            products = await self._catalog_repo.list_products(session)
+            products = await self._catalog_repo.reset_products(session, ts, effective_ws)
             seeded_states = await self._inventory_repo.reset_scenario_tables(
                 session=session,
                 scenario_id=scenario_id,
@@ -974,7 +1360,7 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            await self._catalog_repo.require_product(session, sku_id)
+            await self._catalog_repo.require_product(session, sku_id, effective_ws)
             existing = await self._inventory_repo.get_assignment(
                 session, scenario_id, sku_id, effective_ws
             )
@@ -1043,7 +1429,7 @@ class InventoryRepository:
             self._db.new_session() as session,
             session.begin(),
         ):
-            await self._catalog_repo.require_product(session, sku_id)
+            await self._catalog_repo.require_product(session, sku_id, effective_ws)
             await self._inventory_repo.delete_assignment(
                 session, scenario_id, sku_id, effective_ws
             )

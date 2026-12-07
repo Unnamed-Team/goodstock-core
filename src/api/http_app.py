@@ -15,6 +15,7 @@ from src.api.routers import (
     catalog,
     health,
     inventory,
+    media,
     metrics,
     restock,
     scenarios,
@@ -38,6 +39,7 @@ from src.engine.rescue_agent import CheckoutRescueAgent
 from src.engine.restock_optimizer import RestockOptimizer
 from src.gen.contracts import CatalogContract, StoreAnchorsContract
 from src.logging_config import configure_logging
+from src.storage.media_storage import LocalVolumeMediaStorage
 from src.storage.repository import InventoryRepository
 
 
@@ -67,6 +69,7 @@ def create_app(
 
     resolved_contracts = resolved_settings.resolve_contracts_dir(contracts_dir)
     resolved_db = resolved_settings.resolve_db_path(db_path)
+    resolved_uploads = resolved_settings.resolve_uploads_dir(db_override=resolved_db)
 
     store_catalog = _load_catalog(resolved_contracts)
     anchors = _load_anchors(resolved_contracts)
@@ -75,6 +78,11 @@ def create_app(
         catalog=store_catalog,
         workspace_ttl_seconds=resolved_settings.workspace_ttl_seconds,
         max_workspaces=resolved_settings.max_workspaces,
+        anchors=anchors,
+    )
+    media_storage = LocalVolumeMediaStorage(
+        root_dir=resolved_uploads,
+        max_bytes=resolved_settings.max_image_upload_bytes,
     )
     particle_filter = ParticleFilterEngine(catalog=store_catalog)
     causal_engine = CausalBasketEngine(catalog=store_catalog)
@@ -91,6 +99,7 @@ def create_app(
         catalog=store_catalog,
         anchors=anchors,
         repo=repo,
+        media_storage=media_storage,
         particle_filter=particle_filter,
         causal_engine=causal_engine,
         optimizer=optimizer,
@@ -126,6 +135,7 @@ def create_app(
                     with contextlib.suppress(asyncio.CancelledError):
                         await bg_task
             await runtime.shopper_sim.stop_all_workers()
+            await runtime.close_resources()
             await runtime.repo.close()
 
     openapi_tags: list[dict[str, str]] = [
@@ -158,7 +168,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=runtime.allowed_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Idempotency-Key", WORKSPACE_HEADER_NAME],
     )
 
@@ -197,6 +207,7 @@ def create_app(
 
     app.include_router(health.router)
     app.include_router(catalog.router)
+    app.include_router(media.router)
     app.include_router(inventory.router)
     app.include_router(restock.router)
     app.include_router(alerts.router)

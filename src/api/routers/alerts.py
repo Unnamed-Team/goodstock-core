@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from src.api.dependencies import AlertPath, RuntimeDep, ScenarioQuery, WorkspaceIdDep
+from src.domain.permissions import capability_for_alert_action
 from src.domain.schemas import ApiErrorResponse
 from src.gen.contracts import AlertReviewRequest, ReconciliationAlert
 
@@ -38,6 +39,10 @@ async def get_alerts(
         "side_effects=recompute_engine+ws_broadcast(ALERT_UPDATED)"
     ),
     responses={
+        403: {
+            "model": ApiErrorResponse,
+            "description": "error_code:FORBIDDEN_ROLE_ACTION",
+        },
         404: {
             "model": ApiErrorResponse,
             "description": "error_code:ALERT_NOT_FOUND|SCENARIO_NOT_FOUND|SKU_NOT_FOUND",
@@ -58,6 +63,10 @@ async def review_alert(
     alert_id: AlertPath,
     payload: AlertReviewRequest,
 ) -> ReconciliationAlert:
+    await runtime.require_capability(
+        workspace_id,
+        capability_for_alert_action(payload.action),
+    )
     effective_ws = await runtime.ensure_workspace_ready(workspace_id, payload.scenario_id)
     alert, _state, _seq = await runtime.repo.review_alert(
         alert_id,

@@ -76,7 +76,10 @@ async def checkout_order(
             inventory_map = await runtime.repo.get_inventory_map(
                 payload.scenario_id, effective_ws
             )
-            offer = await runtime.rescue_agent.recommend(
+            engines = await runtime.get_workspace_engines(
+                effective_ws, payload.scenario_id
+            )
+            offer = await engines.rescue_agent.recommend(
                 item.sku_id,
                 cart_sku_ids,
                 inventory_map,

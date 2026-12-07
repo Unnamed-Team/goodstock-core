@@ -2,7 +2,22 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.gen.contracts import AlertKind, ReconciliationAlert, ScenarioId, SkuInventoryState
+from src.domain.permissions import (
+    OperatorAccessState as OperatorAccessState,
+)
+from src.domain.permissions import (
+    OperatorCapability as OperatorCapability,
+)
+from src.domain.permissions import (
+    OperatorRole as OperatorRole,
+)
+from src.gen.contracts import (
+    AlertKind,
+    ProductSpec,
+    ReconciliationAlert,
+    ScenarioId,
+    SkuInventoryState,
+)
 
 
 class ApiErrorResponse(BaseModel):
@@ -103,9 +118,6 @@ class AcceptSubstituteResponse(BaseModel):
     seq: int = Field(ge=0, description="monotonic:scenario_sequence")
 
 
-type OperatorRole = Literal["SUPERVISOR", "RESTOCKER"]
-
-
 class StoreSettings(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -174,6 +186,8 @@ class OperatorSession(BaseModel):
     role: OperatorRole = Field(description="enum:OperatorRole")
     store_name: str = Field(min_length=1, max_length=64, description="str:store_branch_label")
     active: bool = Field(description="bool:session_active")
+    access_state: OperatorAccessState = Field(description="enum:OperatorAccessState")
+    capabilities: list[OperatorCapability] = Field(description="list:OperatorCapability")
     updated_at_ms: int = Field(ge=0, description="epoch_ms; last_session_update")
 
 
@@ -207,3 +221,163 @@ class WorkspaceSessionResponse(BaseModel):
     workspace_id: str = Field(min_length=1, max_length=64, description="id:anonymous_workspace_id")
     created_at_ms: int = Field(ge=0, description="epoch_ms; workspace_created_timestamp")
     expires_at_ms: int = Field(ge=0, description="epoch_ms; workspace_expiration_timestamp")
+
+
+class CreateProductRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:create_catalog_product_payload"},
+    )
+
+    sku_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="nullable; id:optional_custom_sku_identifier",
+    )
+    name: str = Field(min_length=1, max_length=120, description="str:product_name")
+    brand: str = Field(min_length=1, max_length=64, description="str:product_brand")
+    category: str = Field(min_length=1, max_length=64, description="str:taxonomy_category")
+    price_clp: int = Field(ge=1, le=10_000_000, description="unit:CLP; unit_retail_price")
+    unit_margin_clp: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000_000,
+        description="nullable; unit:CLP; unit_gross_margin",
+    )
+    shelf_capacity: int = Field(ge=1, le=500, description="unit:units; max_visible_shelf_capacity")
+    initial_stock: int | None = Field(
+        default=None,
+        ge=0,
+        le=500,
+        description="nullable; unit:units; initial_shelf_stock",
+    )
+    backroom_stock: int | None = Field(
+        default=None,
+        ge=0,
+        le=2000,
+        description="nullable; unit:units; initial_backroom_stock",
+    )
+    bay_id: str = Field(min_length=1, max_length=32, description="id:shelf_bay_identifier")
+    aisle: str | None = Field(
+        default=None,
+        max_length=64,
+        description="nullable; loc:aisle_zone_label",
+    )
+    aisle_distance_m: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=500.0,
+        description="nullable; unit:meters; distance_from_backroom",
+    )
+    restock_seconds: int = Field(
+        default=40,
+        ge=5,
+        le=600,
+        description="unit:seconds; nominal_service_time",
+    )
+    hourly_velocity: float = Field(
+        default=8.0,
+        ge=0.1,
+        le=500.0,
+        description="unit:units/hour; demand_rate",
+    )
+    substitute_sku_ids: list[str] = Field(
+        default_factory=list,
+        description="list:ProductSpec.sku_id; fallback_substitutes",
+    )
+    image_url: str = Field(default="", max_length=2048, description="uri:product_image_url")
+    scenario_id: ScenarioId = Field(default="sim_lider", description="enum:ScenarioId")
+
+
+class UpdateProductRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:update_catalog_product_payload"},
+    )
+
+    name: str = Field(min_length=1, max_length=120, description="str:product_name")
+    brand: str = Field(min_length=1, max_length=64, description="str:product_brand")
+    category: str = Field(min_length=1, max_length=64, description="str:taxonomy_category")
+    price_clp: int = Field(ge=1, le=10_000_000, description="unit:CLP; unit_retail_price")
+    unit_margin_clp: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000_000,
+        description="nullable; unit:CLP; unit_gross_margin",
+    )
+    shelf_capacity: int = Field(ge=1, le=500, description="unit:units; max_visible_shelf_capacity")
+    bay_id: str = Field(min_length=1, max_length=32, description="id:shelf_bay_identifier")
+    aisle: str | None = Field(
+        default=None,
+        max_length=64,
+        description="nullable; loc:aisle_zone_label",
+    )
+    aisle_distance_m: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=500.0,
+        description="nullable; unit:meters; distance_from_backroom",
+    )
+    restock_seconds: int = Field(
+        default=40,
+        ge=5,
+        le=600,
+        description="unit:seconds; nominal_service_time",
+    )
+    hourly_velocity: float = Field(
+        default=8.0,
+        ge=0.1,
+        le=500.0,
+        description="unit:units/hour; demand_rate",
+    )
+    substitute_sku_ids: list[str] = Field(
+        default_factory=list,
+        description="list:ProductSpec.sku_id; fallback_substitutes",
+    )
+    image_url: str = Field(default="", max_length=2048, description="uri:product_image_url")
+    observed_shelf_stock: int | None = Field(
+        default=None,
+        ge=0,
+        le=500,
+        description="nullable; unit:units; target_observed_shelf_stock",
+    )
+    backroom_stock: int | None = Field(
+        default=None,
+        ge=0,
+        le=2000,
+        description="nullable; unit:units; target_backroom_stock",
+    )
+    scenario_id: ScenarioId = Field(default="sim_lider", description="enum:ScenarioId")
+
+
+class ProductMutationResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:product_mutation_result"},
+    )
+
+    product: ProductSpec = Field(description="ref:ProductSpec")
+    state: SkuInventoryState = Field(description="ref:SkuInventoryState")
+    seq: int = Field(ge=0, description="monotonic:scenario_sequence")
+
+
+class ProductDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:product_delete_result"},
+    )
+
+    sku_id: str = Field(description="id:catalog_sku_identifier")
+    deleted: bool = Field(description="bool:true_if_removed")
+    seq: int = Field(ge=0, description="monotonic:scenario_sequence")
+
+
+class ProductImageUploadResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "schema:product_image_upload_result"},
+    )
+
+    image_url: str = Field(description="uri:uploaded_product_image_url")
+    content_type: str = Field(description="mime:verified_image_content_type")
+    size_bytes: int = Field(ge=1, description="unit:bytes; uploaded_file_size")

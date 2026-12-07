@@ -25,6 +25,7 @@ class AppSettings(BaseSettings):
 
     port: int = Field(default=7860, validation_alias="PORT")
     db_path: Path | None = Field(default=None, validation_alias="GOODSTOCK_DB_PATH")
+    uploads_dir: Path | None = Field(default=None, validation_alias="GOODSTOCK_UPLOADS_DIR")
     contracts_dir: Path | None = Field(default=None, validation_alias="GOODSTOCK_CONTRACTS_DIR")
     cors_origins_raw: str | None = Field(default=None, validation_alias="GOODSTOCK_CORS_ORIGINS")
     public_url: str | None = Field(default=None, validation_alias="GOODSTOCK_PUBLIC_URL")
@@ -41,6 +42,10 @@ class AppSettings(BaseSettings):
     max_workspaces: int = Field(
         default=100,
         validation_alias="GOODSTOCK_MAX_WORKSPACES",
+    )
+    max_image_upload_bytes: int = Field(
+        default=2_097_152,
+        validation_alias="GOODSTOCK_MAX_IMAGE_UPLOAD_BYTES",
     )
     gemini_api_key: str | None = Field(default=None, validation_alias="GEMINI_API_KEY")
     groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY")
@@ -93,12 +98,40 @@ class AppSettings(BaseSettings):
                 return 100
         return 100
 
+    @field_validator("max_image_upload_bytes", mode="before")
+    @classmethod
+    def _coerce_max_image_upload_bytes(cls, value: object) -> int:
+        if isinstance(value, bool):
+            return 2_097_152
+        if isinstance(value, int):
+            return max(65_536, min(10_485_760, value))
+        if isinstance(value, str):
+            try:
+                return max(65_536, min(10_485_760, int(value.strip())))
+            except ValueError:
+                return 2_097_152
+        return 2_097_152
+
     def resolve_db_path(self, override: Path | str | None = None) -> Path:
         if override is not None:
             return Path(override)
         if self.db_path is not None:
             return self.db_path
         return Path(__file__).resolve().parents[1] / "goodstock.db"
+
+    def resolve_uploads_dir(
+        self,
+        db_override: Path | str | None = None,
+        uploads_override: Path | str | None = None,
+    ) -> Path:
+        if uploads_override is not None:
+            return Path(uploads_override)
+        if self.uploads_dir is not None:
+            return self.uploads_dir
+        resolved_db = self.resolve_db_path(db_override)
+        if str(resolved_db) == ":memory:" or str(resolved_db).startswith("file:"):
+            return Path(__file__).resolve().parents[1] / "uploads"
+        return resolved_db.parent / "uploads"
 
     def resolve_contracts_dir(self, override: Path | str | None = None) -> Path:
         if override is not None:

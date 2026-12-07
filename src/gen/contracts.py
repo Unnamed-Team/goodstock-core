@@ -41,6 +41,7 @@ type WsFrameType = Literal[
     "STATE_SNAPSHOT",
     "INVENTORY_UPDATED",
     "ALERT_UPDATED",
+    "CATALOG_UPDATED",
     "SCENARIO_RESET",
     "EVENT_ACK",
 ]

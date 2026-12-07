@@ -13,7 +13,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from src.domain.schemas import MetricsHistoryPoint, OperatorRole, OperatorSession, StoreSettings
+from src.domain.permissions import (
+    OperatorRole,
+    resolve_access_state,
+    resolve_capabilities,
+)
+from src.domain.schemas import MetricsHistoryPoint, OperatorSession, StoreSettings
 from src.gen.contracts import (
     ABMetrics,
     AlertKind,
@@ -46,7 +51,11 @@ class WorkspaceRow(Base):
 
 class ProductRow(Base):
     __tablename__ = "products"
+    __table_args__ = (
+        Index("idx_products_workspace_updated", "workspace_id", "updated_at_ms"),
+    )
 
+    workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     sku_id: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     brand: Mapped[str] = mapped_column(Text, nullable=False)
@@ -417,6 +426,9 @@ class MetricsHistoryRow(Base):
 
 class OperatorSessionRow(Base):
     __tablename__ = "operator_sessions"
+    __table_args__ = (
+        CheckConstraint("role IN ('SUPERVISOR', 'RESTOCKER')", name="ck_operator_sessions_role"),
+    )
 
     workspace_id: Mapped[str] = mapped_column(Text, primary_key=True)
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -428,11 +440,14 @@ class OperatorSessionRow(Base):
 
     def to_schema(self) -> OperatorSession:
         role: OperatorRole = "RESTOCKER" if self.role == "RESTOCKER" else "SUPERVISOR"
+        active = bool(self.active)
         return OperatorSession(
             session_id=self.session_id,
             operator_name=self.operator_name,
             role=role,
             store_name=self.store_name,
-            active=bool(self.active),
+            active=active,
+            access_state=resolve_access_state(role, active),
+            capabilities=resolve_capabilities(role, active),
             updated_at_ms=self.updated_at_ms,
         )
